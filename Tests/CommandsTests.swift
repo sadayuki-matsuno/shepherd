@@ -292,4 +292,34 @@ func runCommandsTests() {
         expectEq(zellijFocusedPaneId(fromListClients: "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n2 plugin_5 -"),
                  "plugin_5", "a plugin pane passes through unstripped (never matches a terminal target)")
     }
+
+    test("parseRexBlocks: block ls --json → live block id → window id (measured 2026-12-20)") {
+        let json = """
+        {"blocks":[{"block_id":"block:a","label":"shell","window_id":"window:1","owner":"client:x"},
+                   {"block_id":"block:b","label":"shell","window_id":"window:2"},
+                   {"block_id":"block:c","label":"floating"}]}
+        """
+        let blocks = parseRexBlocks(json)
+        expectEq(blocks?["block:a"], "window:1")
+        expectEq(blocks?["block:b"], "window:2")
+        expect(blocks?.keys.contains("block:c") == true, "a block without a window is still live")
+        expectEq(parseRexBlocks("{\"blocks\":[]}")?.count, 0, "no blocks is an answer, not a failure")
+        expectNil(parseRexBlocks("not json"), "unparseable → nil (rex unavailable)")
+        expectNil(parseRexBlocks("{\"other\":1}"), "unknown shape → nil")
+    }
+
+    test("rexLocalAppClient: the app client on this Mac, not a remote one or a CLI") {
+        let json = """
+        {"clients":[
+          {"client_id":"client:cli","info":{"kind":"cli"},"principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:remote","info":{"kind":"app"},"principal":{"kind":"tailscale","transport":"tailscale"}},
+          {"client_id":"client:bare","principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:other-user","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","uid":502}},
+          {"client_id":"client:local","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","uid":501}}
+        ]}
+        """
+        expectEq(rexLocalAppClient(json, uid: 501), "client:local")
+        expectNil(rexLocalAppClient(json, uid: 999), "no app of ours connected → nil")
+        expectNil(rexLocalAppClient("garbage", uid: 501))
+    }
 }

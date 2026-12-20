@@ -302,7 +302,8 @@ extension AppDelegate {
                 // (The zellij session name is gone, 2026-07-15 — auto-generated names like
                 // "implacable-…" overflowed the tip and answered nothing. Sendability keeps
                 // its chip; the name itself only matters to zellij internals.)
-                if row.zellijSendable {
+                // A Rex pane takes `rex send` in any layout, so it is always sendable.
+                if row.zellijSendable || row.rexPane != nil {
                     head.addArrangedSubview(tinyChip(L("送信可", "sendable"), color: Cat.green))
                 }
                 tip.addArrangedSubview(head)
@@ -920,6 +921,9 @@ extension AppDelegate {
         if row.backend == .zellij {
             card.onClick = { [weak self] in self?.openRow(row) }
             card.toolTip = L("クリック: zellij を開く / 右クリック: メニュー", "click: attach zellij / right-click: menu")
+        } else if row.backend == .rex {
+            card.onClick = { [weak self] in self?.openRow(row) }
+            card.toolTip = L("クリック: Rex でペインを開く / 右クリック: メニュー", "click: focus the pane in Rex / right-click: menu")
         } else if row.backend == .vscode {
             let editor = editorDisplayName(row.editorBundleId)
             card.onClick = { [weak self] in self?.openRow(row) }
@@ -993,6 +997,8 @@ extension AppDelegate {
         // open / jump
         if row.backend == .zellij {
             menu.addItem(ClosureMenuItem(L("zellij を開く ↗", "Attach zellij ↗")) { [weak self] in self?.openRow(row) })
+        } else if row.backend == .rex {
+            menu.addItem(ClosureMenuItem(L("Rex で開く ↗", "Open in Rex ↗")) { [weak self] in self?.openRow(row) })
         } else if row.backend == .vscode {
             let editor = editorDisplayName(row.editorBundleId)
             menu.addItem(ClosureMenuItem(L("\(editor) で開く ↗", "Open in \(editor) ↗")) { [weak self] in self?.openRow(row) })

@@ -254,6 +254,7 @@ struct AgentRow {
     var monitors: [MonitorTask] = []   // Monitor watches started and not yet ended (sessionTaskMarks)
     var contextWindowTokens: Int? = nil  // the denominator contextPct was actually divided by —
                                          // kept so the hover never re-derives a different window
+    var rexPane: RexPane? = nil        // .rex only: the Rex pane to focus / send to
 
     // What this session runs on, as chip text ("zellij" / "VS Code" / "Ghostty" / "claude -p" …).
     var runtime: String? {
@@ -261,10 +262,11 @@ struct AgentRow {
                      entrypoint: entrypoint, isBackground: isBackground, isSubagent: isSubagent)
     }
 
-    // Can Shepherd deliver keystrokes to this row? A single-pane zellij session (B1), or a zellij
+    // Can Shepherd deliver keystrokes to this row? A single-pane zellij session (B1), a zellij
     // pane we can target by id (multi-pane — needs an attached client at send time; deliverText
-    // handles that refusal).
-    var sendable: Bool { zellijSendable || zellijPaneId != nil }
+    // handles that refusal), or a Rex pane (`rex send -b` targets the block directly, whatever the
+    // layout and whether or not anyone is viewing it).
+    var sendable: Bool { zellijSendable || zellijPaneId != nil || rexPane != nil }
     // Inline reply reaches a session either through its terminal (sendable) or — for a live
     // background worker — through the daemon control socket's authed `reply` op (P3, 2026-07-10).
     // A VSCode terminal is deliberately NOT replyable: no external key injection exists, and the
@@ -477,6 +479,24 @@ struct EnvFacts: Equatable {
     // became the key). Kept for background workers too: the cc-daemon is per config dir, so a
     // worker's inherited value names its own dir, unlike the terminal facts above.
     var configDir: String?
+    // REX_BLOCK ("block:<uuid>") and REX_SERVER ("unix:///…/server.sock") — set by Rex in every
+    // terminal pane it opens (measured 2026-12-20). The block is the pane's stable id (it survives
+    // a tab moving between sessions); the server is passed back to the rex CLI so commands target
+    // the server that owns the pane. Inherited like ZELLIJ_*, so a process cold-started from a Rex
+    // pane leaks them — resolveBackend only trusts a block the server currently lists.
+    var rexBlock: String? = nil
+    var rexServer: String? = nil
+}
+
+// A Rex terminal pane a session lives in — what stage-2/3 callers need to focus it (`rex focus`)
+// or type into it (`rex send -b`). `server` is the pane's REX_SERVER (nil = the CLI's default);
+// `windowId` is the tab holding it, from the per-refresh `rex block ls`. The session id is NOT
+// kept: `block ls` doesn't report it and a tab can move between sessions, so the jump asks
+// `rex session inspect <block>` at click time instead.
+struct RexPane: Equatable {
+    let server: String?
+    let blockId: String
+    let windowId: String?
 }
 
 // A CLAUDE_CONFIG_DIR value as Shepherd uses it: standardized, and nil when it is empty or is just
@@ -501,7 +521,9 @@ func envFacts(_ env: [String: String], isBackground: Bool) -> EnvFacts {
                     parentSessionId: nonEmpty("SHEPHERD_PARENT_SESSION_ID"),
                     termProgram: isBackground ? nil : nonEmpty("TERM_PROGRAM"),
                     bundleId: isBackground ? nil : nonEmpty("__CFBundleIdentifier"),
-                    configDir: nonDefaultConfigDir(env["CLAUDE_CONFIG_DIR"]))
+                    configDir: nonDefaultConfigDir(env["CLAUDE_CONFIG_DIR"]),
+                    rexBlock: isBackground ? nil : nonEmpty("REX_BLOCK"),
+                    rexServer: isBackground ? nil : nonEmpty("REX_SERVER"))
 }
 
 // Is a source that watches the session RIGHT NOW reporting an open prompt? The daemon socket sees its
@@ -536,11 +558,14 @@ func liveBlocked(job: DaemonJob?, registry: SessionRegistryEntry?) -> Bool {
 // a home to jump to and a parent to nest under — the two things the status hook otherwise supplies.
 func claudeAgentRow(_ e: ClaudeAgentEntry, updatedAt: Date?, git g: GitFacts? = nil,
                     daemon: DaemonJob? = nil, env: EnvFacts = EnvFacts(),
-                    underZellij: Bool? = nil, entrypoint: String? = nil) -> AgentRow {
+                    underZellij: Bool? = nil, entrypoint: String? = nil,
+                    rexBlocks: [String: String?] = [:]) -> AgentRow {
     let dirName = (e.cwd as NSString).lastPathComponent
     let parentName = ((e.cwd as NSString).deletingLastPathComponent as NSString).lastPathComponent
+    let rexWindow = env.rexBlock.flatMap { rexBlocks[$0] }
     let backend = resolveBackend(zellijSession: env.zellijSession, termProgram: env.termProgram,
-                                 underZellij: underZellij, entrypoint: entrypoint)
+                                 underZellij: underZellij, entrypoint: entrypoint,
+                                 rexBlockLive: rexWindow != nil)
     return AgentRow(sessionId: e.sessionId, model: nil, contextPct: nil,
                     status: liveStatus(daemon: daemon, registry: nil, cli: e),
                     label: e.name ?? dirName, cwd: e.cwd, dirName: dirName,
@@ -563,7 +588,10 @@ func claudeAgentRow(_ e: ClaudeAgentEntry, updatedAt: Date?, git g: GitFacts? = 
                     updatedAt: updatedAt, lastMessage: nil, startedAt: e.startedAt,
                     isBackground: e.isBackground, pid: e.pid, needs: daemon?.needs,
                     editorBundleId: backend == .vscode ? env.bundleId : nil,
-                    termProgram: env.termProgram, entrypoint: entrypoint)
+                    termProgram: env.termProgram, entrypoint: entrypoint,
+                    rexPane: backend == .rex ? env.rexBlock.map {
+                        RexPane(server: env.rexServer, blockId: $0, windowId: rexWindow ?? nil)
+                    } : nil)
 }
 
 // MARK: - Agent-tool subagents (teammates)
@@ -887,9 +915,11 @@ struct AgentLink {
 //    TERM_PROGRAM, opened via its __CFBundleIdentifier). Jumpable (`open -b <bundle> <cwd>`), but
 //    no external key injection exists, so there is no inline reply — the click lands keyboard
 //    focus in the editor and the user answers there (see AgentRow.replyable)
+//  - rex: a Rex terminal pane (REX_BLOCK, live on its server). Jump = `rex focus <block>` + raise
+//    Rex.app; send = `rex send -b <block>` (no focus needed, so every rex row is sendable)
 //  - other: a background worker (opens with `claude attach`), or a Claude started straight in a
 //    terminal, which Shepherd can only display and stop
-enum Backend { case zellij, vscode, other }
+enum Backend { case zellij, vscode, rex, other }
 
 // Resolve a row's Backend from its env facts (2026-07-11, all measured). TERM_PROGRAM travels:
 // zellij passes the HOST terminal's value through unscrubbed (a zellij pane under Ghostty reads
@@ -904,14 +934,31 @@ enum Backend { case zellij, vscode, other }
 // extension-panel session ("claude-vscode") is spawned directly by the extension — no integrated
 // terminal, so TERM_PROGRAM stays whatever shell cold-started VS Code and any zellij vars are that
 // shell's leak. Env would classify it as a stranger's pane; the entrypoint says where it really is.
+//
+// Rex (2026-12-20) leaks the same way zellij does — REX_BLOCK is inherited by anything started from
+// a Rex pane — so `rexBlockLive` (REX_BLOCK names a block the Rex server lists right now; false when
+// rex is unavailable) is required, and the vscode branch above ignores it outright: a VS Code
+// cold-started from a Rex pane has TERM_PROGRAM=vscode plus a leaked block. When both zellij and Rex
+// vars are present, ancestry decides again: zellij running inside a Rex pane makes the claude a
+// zellij descendant (the nearer multiplexer owns it); a Rex launched from a zellij pane leaks
+// ZELLIJ_* into its panes, whose claude is NOT a zellij descendant. Unknown ancestry keeps the
+// pre-Rex zellij verdict. Liveness alone is not enough either: the source pane stays live while
+// tmux / screen / another terminal app started inside it carries the same REX_BLOCK, and a
+// `rex send -b` would type into that pane's foreground program, not this session. Only a
+// TERM_PROGRAM of exactly "rex" (set on every claude directly in a Rex pane, measured 2026-12-20;
+// zellij passes it through, tmux and terminal apps overwrite it) proves the session is the pane.
 func resolveBackend(zellijSession: String?, termProgram: String?, underZellij: Bool? = nil,
-                    entrypoint: String? = nil) -> Backend {
+                    entrypoint: String? = nil, rexBlockLive: Bool = false) -> Backend {
     if entrypoint == "claude-vscode" { return .vscode }
     if termProgram == "vscode" {
         if zellijSession != nil, underZellij == true { return .zellij }
         return .vscode
     }
-    return zellijSession != nil ? .zellij : .other
+    let inRexPane = rexBlockLive && termProgram == "rex"
+    if zellijSession != nil {
+        return inRexPane && underZellij == false ? .rex : .zellij
+    }
+    return inRexPane ? .rex : .other
 }
 
 // Does `pid`'s ancestor chain contain a zellij process? zellij panes are children of the zellij
@@ -952,6 +999,7 @@ func terminalDisplayName(_ termProgram: String?) -> String? {
     case "ghostty": return "Ghostty"
     case "iTerm.app": return "iTerm"
     case "Apple_Terminal": return "Terminal"
+    case "rex": return "Rex"
     case let other?: return other
     }
 }
@@ -980,6 +1028,7 @@ func runtimeGlyph(backend: Backend, runtime: String?) -> String? {
     switch backend {
     case .vscode: return "chevron.left.forwardslash.chevron.right"
     case .zellij: return "square.split.2x1"
+    case .rex:    return "rectangle.split.3x1"
     case .other:  return runtime == "claude -p" ? "terminal" : "apple.terminal"
     }
 }
@@ -992,6 +1041,7 @@ func runtimeLabel(backend: Backend, termProgram: String?, editorBundleId: String
     }
     switch backend {
     case .zellij: return "zellij"
+    case .rex: return "Rex"
     case .vscode: return editorDisplayName(editorBundleId)
     case .other: return terminalDisplayName(termProgram)
     }

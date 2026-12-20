@@ -162,8 +162,8 @@ extension AppDelegate {
     }
 
     // Send the reply: a background worker takes it over the daemon socket's authed `reply` op;
-    // anything else goes down the zellij route (deliverText: focus pane → write-chars → Enter →
-    // focus back). The card shows a session-keyed "waiting" state until the agent unblocks —
+    // anything else goes down the terminal route (deliverText: zellij focus pane → write-chars →
+    // Enter → focus back, or Rex `send` + `send-key enter`). The card shows a session-keyed "waiting" state until the agent unblocks —
     // repainted NOW so it doesn't lag until the next refresh.
     func sendReplyToRow(_ row: AgentRow, text: String?) {
         let text = text ?? ""
@@ -189,7 +189,7 @@ extension AppDelegate {
                         self.flashHint(L("送信できませんでした（daemon に届きません）— attach で直接回答してください",
                                          "couldn't reach the daemon — attach and answer there"))
                     } else {
-                        self.zellijBlockedHint()
+                        self.sendFailedHint(row)
                     }
                 }
                 self.refresh()

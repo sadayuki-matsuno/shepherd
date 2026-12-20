@@ -185,7 +185,7 @@ extension AppDelegate {
         for r in rows.sorted(by: { style(for: $0.status).order < style(for: $1.status).order }) {
             let ctx = r.contextPct.map { String(format: "%.0f%%", $0 * 100) } ?? "-"
             let age = Int(now.timeIntervalSince(r.statusSince))
-            w("[\(r.backend)] \(r.status)\(r.stale ? " STALE" : "") | \(r.label) | sess=\(r.sessionId.prefix(8)) zellij=\(r.zellijSession ?? "-")\(r.zellijPaneId.map { ":p\($0)" } ?? "")\(r.zellijSendable ? "(sendable)" : "") branch=\(r.branch ?? "-") ±\(r.changedFiles.map(String.init) ?? "-") ctx=\(ctx) age=\(age)s links=\(r.links.count) agents=\(r.subagents.count) parent=\(r.parentSessionId.map { String($0.prefix(8)) } ?? "-")")
+            w("[\(r.backend)] \(r.status)\(r.stale ? " STALE" : "") | \(r.label) | sess=\(r.sessionId.prefix(8)) zellij=\(r.zellijSession ?? "-")\(r.zellijPaneId.map { ":p\($0)" } ?? "")\(r.zellijSendable ? "(sendable)" : "") \(r.rexPane.map { "rex=\($0.blockId)@\($0.windowId ?? "-")" } ?? "") branch=\(r.branch ?? "-") ±\(r.changedFiles.map(String.init) ?? "-") ctx=\(ctx) age=\(age)s links=\(r.links.count) agents=\(r.subagents.count) parent=\(r.parentSessionId.map { String($0.prefix(8)) } ?? "-")")
             if let act = r.activity { w("    prompt=\(act.prefix(80))") }
             if r.shellRunning || !r.monitors.isEmpty || r.isWorktree {
                 w("    marks shell=\(r.shellRunning) worktree=\(r.isWorktree) monitors=\(r.monitors.map { "\($0.taskId)\($0.persistent ? "(persistent)" : "")" })")
