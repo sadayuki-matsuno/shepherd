@@ -981,6 +981,25 @@ func runBoardTests() {
                   "a new blocked episode starts clean")
     }
 
+    test("blockedQuestion: A answered then B asked — the screen's B wins over the transcript's answered A") {
+        let savedProjects = claudeProjectsDir
+        claudeProjectsDir = (testTmpDir as NSString).appendingPathComponent("answered-projects")
+        defer { claudeProjectsDir = savedProjects }
+        let cwd = "/tmp/answered-repo", sid = "answered0-1111"
+        let dir = (claudeProjectsDir as NSString).appendingPathComponent(sanitizeCwd(cwd))
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let lines = [
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"qA","input":{"questions":[{"question":"Question A?","options":[{"label":"x"}]}]}}]}}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"qA","content":"x"}]}}"#,
+        ]
+        try? (lines.joined(separator: "\n") + "\n")
+            .write(toFile: (dir as NSString).appendingPathComponent("\(sid).jsonl"), atomically: true, encoding: .utf8)
+        let since = Date(timeIntervalSince1970: 1_800_000_900)
+        let q = blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen })
+        expect(q?.contains("Question A") == false, "the answered question is not shown")
+        expectEq(q.map { String($0.prefix(26)) }, "Ask · Drink\n\nTea or coffee", "read from the screen")
+    }
+
     test("replyPreviewText: a remote row with no question / needs falls back to its wire lastMessage") {
         var r = makeRow(sessionId: "r1", status: "blocked")
         r.remoteHost = "studio"
