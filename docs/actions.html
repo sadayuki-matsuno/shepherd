@@ -89,6 +89,7 @@
     <ul lang="en">
       <li><strong>zellij session</strong> — attaches the zellij session in your terminal and focuses the exact pane, even in a multi-pane tab.</li>
       <li><strong>Rex pane</strong> — focuses the session's pane with <code>rex focus</code> and brings Rex to the front. Focus is shared by every connected Rex app, so other devices viewing the same session follow too. Switching your Mac's Rex window to that session/tab works only while Rex's Remote Control is on; otherwise Rex comes to the front as it is.</li>
+      <li><strong>Session on another Mac</strong> (an <a href="board.html#remote">other-Mac section</a>) — focuses its Rex pane on that Mac with <code>rex -S &lt;host&gt; focus</code> and brings Rex to the front here, switching this Mac's Rex window to it when Remote Control is on. Sessions not in a Rex pane there can't be opened from here.</li>
       <li><strong>VS Code integrated terminal or Claude Code extension panel</strong> — raises the editor window that has the session's folder open. The card remembers which app hosts it, so Cursor/Windsurf-style forks are covered by design (untested — no fork on the bench yet). These cards wear a small <code>&lt;/&gt;</code> mark.</li>
       <li><strong>Background worker</strong> — opens its live TUI with <code>claude attach &lt;id&gt;</code> in a new terminal window. A <em>finished</em> record asks first, then reopens the session where it left off.</li>
       <li><strong>Bare-terminal session</strong> — Shepherd can see it but can't know which window it lives in; the card says so instead of jumping.</li>
@@ -97,6 +98,7 @@
     <ul lang="ja">
       <li><strong>zellij セッション</strong> — ターミナルでその zellij セッションに attach し、マルチペインのタブでも該当ペインに正確にフォーカスします。</li>
       <li><strong>Rex のペイン</strong> — <code>rex focus</code> でそのペインにフォーカスし、Rex を前面に出します。フォーカスは接続中のすべての Rex アプリで共有されるため、同じセッションを見ている他の端末の表示も追従します。この Mac の Rex ウィンドウをそのセッション／タブへ切り替えるのは Rex の Remote Control が有効なときだけで、無効なら Rex がそのまま前面に出ます。</li>
+      <li><strong>別の Mac のセッション</strong>（<a href="board.html#remote">別の Mac のセクション</a>）— その Mac の Rex のペインに <code>rex -S &lt;ホスト&gt; focus</code> でフォーカスし、この Mac の Rex を前面に出します（Remote Control が有効なら Rex のウィンドウもそのセッションに切り替わります）。相手側で Rex のペイン以外で動くセッションは、ここからは開けません。</li>
       <li><strong>VS Code 統合ターミナル / Claude Code 拡張パネル</strong> — そのセッションのフォルダを開いているエディタウィンドウを前面に出します。どのアプリに居るかをカードが覚えているため、Cursor / Windsurf 系のフォークにも対応する設計です（フォークでの動作は未検証）。このカードには小さな <code>&lt;/&gt;</code> マークが付きます。</li>
       <li><strong>バックグラウンドワーカー</strong> — 新しいターミナルウィンドウで <code>claude attach &lt;id&gt;</code> を実行し、ライブ TUI を開きます。<em>終了済み</em>の記録はまず確認を挟み、そのセッションを中断した場所から再開します。</li>
       <li><strong>素のターミナルのセッション</strong> — Shepherd はその存在を認識できますが、どのウィンドウに居るかは分からないため、ジャンプせずカードにその旨を表示します。</li>
@@ -117,13 +119,13 @@
     </p>
     <ul lang="en">
       <li>a <strong>zellij</strong> session gets keystrokes typed into its pane (works without switching windows; for multi-pane tabs a client must be attached somewhere);</li>
-      <li>a <strong>Rex</strong> pane gets the text with <code>rex send</code> plus Enter — any layout, no focus change needed;</li>
+      <li>a <strong>Rex</strong> pane gets the text with <code>rex send</code> plus Enter — any layout, no focus change needed — including a Rex pane on <strong>another Mac</strong> (<code>rex -S &lt;host&gt; send</code>);</li>
       <li>a <strong>background worker</strong> gets the reply over the cc-daemon control socket — the same channel <code>claude attach</code> uses;</li>
       <li>a <strong>VS Code terminal</strong> accepts no outside keystrokes, so there is no inline reply — click the card instead: it raises the editor with keyboard focus, and you answer right there.</li>
     </ul>
     <ul lang="ja">
       <li><strong>zellij</strong> セッションには、そのペインへキー入力が送られます（ウィンドウを切り替えずに動作しますが、マルチペインのタブではどこかにクライアントが attach している必要があります）;</li>
-      <li><strong>Rex</strong> のペインには <code>rex send</code> と Enter でテキストが送られます（レイアウトを問わず、フォーカスの移動も不要です）;</li>
+      <li><strong>Rex</strong> のペインには <code>rex send</code> と Enter でテキストが送られます（レイアウトを問わず、フォーカスの移動も不要です）。<strong>別の Mac</strong> の Rex のペインも同じです（<code>rex -S &lt;ホスト&gt; send</code>）;</li>
       <li><strong>バックグラウンドワーカー</strong>には cc-daemon control socket 経由で回答が届きます — <code>claude attach</code> が使うのと同じチャネルです;</li>
       <li><strong>VS Code のターミナル</strong>は外部からのキー入力を受け付けないため、インライン回答はありません — 代わりにカードをクリックしてください。キーボードフォーカスごとエディタが前面に出るので、そのまま回答できます。</li>
     </ul>

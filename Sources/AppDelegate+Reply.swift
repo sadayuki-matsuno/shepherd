@@ -145,15 +145,16 @@ extension AppDelegate {
             // and holds no question at all (measured 2026-07-10). The daemon's `needs` is the only
             // live account of what it's asking — and it always has one, since that's what marks the
             // worker blocked in the first place.
-            let needs = row.needs?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let question = blockedPromptFromTranscript(cwd: row.cwd, sessionId: row.sessionId)
-                ?? (needs?.isEmpty == false ? needs : nil)
+            //
+            // A remote row has no transcript here: its question came over the wire (row.question),
+            // and failing that its lastMessage is the one account of what it said (replyPreviewText).
             let last = lastAssistantTextFromTranscript(cwd: row.cwd, sessionId: row.sessionId)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleaned = question ?? last
+            let cleaned = replyPreviewText(row, transcriptQuestion: blockedPromptFromTranscript(cwd: row.cwd, sessionId: row.sessionId),
+                                           transcriptLast: last)
                 ?? L("（読み取れませんでした。ジャンプして確認してください）", "(couldn't read the prompt — click the row to jump)")
             DispatchQueue.main.async {
-                rawText = last ?? ""
+                rawText = last ?? row.lastMessage ?? ""
                 cleanedText = cleaned
                 textView.string = cleaned
                 textView.scrollRangeToVisible(NSRange(location: 0, length: 0))   // question is at the top

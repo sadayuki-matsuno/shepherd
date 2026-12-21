@@ -217,6 +217,9 @@ func fetchAgents() -> [AgentRow] {
         // A background worker's `claude agents` name is its AI title and belongs on the activity
         // line; an interactive session's ("shepherd-c3") is a better label than the bare directory.
         let lastPrompt = transcriptTailValue(cwd: cwd, sessionId: e.sessionId, type: "last-prompt", field: "lastPrompt")
+        let rexPane = backend == .rex ? env.rexBlock.map {
+            RexPane(server: env.rexServer, blockId: $0, windowId: rexBlocks[$0] ?? nil)
+        } : nil
         return AgentRow(sessionId: e.sessionId, model: ctx.model, advisor: ctx.advisor, contextPct: ctx.pct,
                         permissionMode: transcriptTailValue(cwd: cwd, sessionId: e.sessionId,
                                                             type: "permission-mode", field: "permissionMode"),
@@ -247,7 +250,10 @@ func fetchAgents() -> [AgentRow] {
                         startedAt: e.startedAt,
                         forkKey: transcriptForkKey(cwd: cwd, sessionId: e.sessionId),
                         isBackground: e.isBackground, pid: e.pid,
-                        needs: job?.needs ?? (reg?.status == "waiting" ? reg?.waitingFor : nil),
+                        // The daemon's stated decision only. The registry's waitingFor is a generic
+                        // label ("input needed" / "permission prompt") that would shadow the real
+                        // question and the last message in the card preview (blockedPreviewText).
+                        needs: job?.needs,
                         editorBundleId: backend == .vscode ? env.bundleId : nil,
                         termProgram: env.termProgram, entrypoint: reg?.entrypoint,
                         // The session's own env first (see envConfigDirs above); the registry file's
@@ -256,9 +262,14 @@ func fetchAgents() -> [AgentRow] {
                         effort: ctx.effort, fastMode: ctx.fast,
                         shellRunning: marks.shell, monitors: marks.monitors,
                         contextWindowTokens: ctx.window,
-                        rexPane: backend == .rex ? env.rexBlock.map {
-                            RexPane(server: env.rexServer, blockId: $0, windowId: rexBlocks[$0] ?? nil)
-                        } : nil)
+                        rexPane: rexPane,
+                        // Leads the card preview, and crosses to other Macs. The transcript has it only
+                        // once answered (CLI 2.1.353), so a Rex pane's screen is read and kept for the
+                        // blocked episode (blockedQuestion; BoardServer re-reads it once soon after).
+                        question: status == "blocked"
+                            ? blockedQuestion(sessionId: e.sessionId, cwd: cwd, since: statusSince,
+                                              screen: { rexPane.flatMap(rexPaneScreen) })
+                            : nil)
     }
 
     // Each row's facts are dominated by subprocess / file IO, so build rows concurrently — wall-clock
@@ -339,6 +350,7 @@ func fetchAgents() -> [AgentRow] {
     transcriptErrorCache = transcriptErrorCache.filter { liveSessions.contains($0.key) }
     activityFallbackCache = activityFallbackCache.filter { liveSessions.contains($0.key) }
     lastMessageCache = lastMessageCache.filter { liveSessions.contains($0.key) }
+    blockedQuestionCache = blockedQuestionCache.filter { liveSessions.contains($0.key) }
     factsLock.unlock()
     // The transcript routing map is merged rather than rebuilt (see readSessionsRegistry), so this
     // is what keeps it from growing forever.

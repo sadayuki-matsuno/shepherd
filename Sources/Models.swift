@@ -216,7 +216,7 @@ struct AgentRow {
     let subagents: [SubagentRecord]  // Agent-tool subagents spawned by this session (all states)
     let zellijSendable: Bool  // a zellij row we can safely send keystrokes to (1 tab / 1 pane, B1)
     let updatedAt: Date?      // status file's updated_at (last real event) — drives the 24h filter (A3)
-    let lastMessage: String?  // latest assistant text (A2) — the finished/blocked "last utterance" line
+    var lastMessage: String?  // latest assistant text (A2) — the finished/blocked "last utterance" line
     // Trailing defaulted fields (kept last so existing positional call sites are unaffected):
     var startedAt: Date? = nil    // session start (status file's started_at) — picks the root of a fork group
     var forkKey: String? = nil    // fork fingerprint: the FIRST user message's timestamp. A --fork-session
@@ -255,6 +255,17 @@ struct AgentRow {
     var contextWindowTokens: Int? = nil  // the denominator contextPct was actually divided by —
                                          // kept so the hover never re-derives a different window
     var rexPane: RexPane? = nil        // .rex only: the Rex pane to focus / send to
+    var remoteHost: String? = nil      // a row from another Mac's board (Rex stage 2): that host's
+                                       // Rex label. Display + click + reply only — no pid, cwd or
+                                       // transcript of it exists here (BoardProtocol.swift)
+    var remoteHasProcess: Bool? = nil  // remote rows only: does that Mac have a process behind it (its
+                                       // pid != nil — the pid itself doesn't cross the wire). Tells a
+                                       // live bg worker from a finished record. nil = an older peer
+                                       // that doesn't say: neither archived nor marked parked
+    var question: String? = nil        // a blocked session's pending AskUserQuestion / ExitPlanMode,
+                                       // from its transcript (blockedPromptFromTranscript): read by
+                                       // fetchAgents for a local blocked row, carried on the wire
+                                       // for a remote one (that Mac read it). Leads the card preview
 
     // What this session runs on, as chip text ("zellij" / "VS Code" / "Ghostty" / "claude -p" …).
     var runtime: String? {
@@ -493,10 +504,15 @@ struct EnvFacts: Equatable {
 // `windowId` is the tab holding it, from the per-refresh `rex block ls`. The session id is NOT
 // kept: `block ls` doesn't report it and a tab can move between sessions, so the jump asks
 // `rex session inspect <block>` at click time instead.
+//
+// `host` (stage 2, #39) is set on a row that came from another Mac's board: the Rex host label to
+// pass as `-S <host>` (never REX_SERVER — an unreachable one silently falls back to the local
+// server). nil = a pane on one of this Mac's own servers, addressed through `server`.
 struct RexPane: Equatable {
     let server: String?
     let blockId: String
     let windowId: String?
+    var host: String? = nil
 }
 
 // A CLAUDE_CONFIG_DIR value as Shepherd uses it: standardized, and nil when it is empty or is just
@@ -791,6 +807,9 @@ func closeMethod(for row: AgentRow) -> CloseMethod {
     // A subagent card has nothing external to stop: no pid, no daemon record, and its synthetic
     // session id is not a UUID `claude stop` would recognize.
     guard !row.sessionId.isEmpty, !row.isSubagent else { return .unavailable }
+    // Another Mac's session: its pid and daemon are on that Mac — `claude stop` / SIGTERM here would
+    // hit nothing (or, worse, a same-numbered local pid).
+    if row.remoteHost != nil { return .unavailable }
     // A background worker under another CLAUDE_CONFIG_DIR belongs to THAT dir's cc-daemon, and every
     // route we have — the roster file, the control socket, `claude stop` — is wired to the default
     // one. It would answer ENOJOB, which stopBackgroundWorker reads as the desired end state and
@@ -806,7 +825,7 @@ func closeMethod(for row: AgentRow) -> CloseMethod {
 // session's worktree, which is why it's a separate, confirmed menu item rather than part of close.
 // (Measured: rm keeps the conversation transcript, and is not idempotent — a second rm exits 1.)
 func removableRecord(_ row: AgentRow) -> String? {
-    guard row.isBackground, row.pid == nil, !row.sessionId.isEmpty else { return nil }
+    guard row.isBackground, row.pid == nil, !row.sessionId.isEmpty, row.remoteHost == nil else { return nil }
     return shortSessionId(row.sessionId)
 }
 
@@ -832,12 +851,63 @@ func keepAwakeCount(_ rows: [AgentRow], now: Date = Date()) -> Int {
     }.count
 }
 
-// The menu-bar icon's badge: everything stopped on a human — blocked sessions (the same rows the
-// header's needs-input pill counts, so pass the 24h-filtered board) plus routines stopped at a
-// permission prompt (the ROUTINES section's approval chip). 0 = bare icon.
+// The menu-bar icon's badge: everything stopped on a human — blocked sessions, local AND the other
+// Macs' current (not stale) rows (the same rows headerStatusCounts counts for the header / strip
+// pills, so pass the 24h-filtered board) plus routines stopped at a permission prompt (the ROUTINES
+// section's approval chip). 0 = bare icon. Notifications, sleep prevention and the Stream Deck stay
+// local-only: they act on this Mac's sessions.
 func attentionCount(rows: [AgentRow], routines: [Routine]) -> Int {
     rows.filter { $0.status == "blocked" }.count
         + routines.filter { $0.liveState == "requires_action" }.count
+}
+
+// The header / minimized-strip status pills: blocked and working across this Mac's rows and the
+// displayed (non-stale) remote rows — the same population as the menu-bar badge, so the pill and
+// the badge never disagree. total decides "no agents" vs "all idle".
+func headerStatusCounts(local: [AgentRow], remote: [AgentRow]) -> (blocked: Int, working: Int, total: Int) {
+    let all = local + remote
+    return (all.filter { $0.status == "blocked" }.count, all.filter { $0.status == "working" }.count, all.count)
+}
+
+// A blocked card's one-line "? …" preview: the real question first (transcript / wire), then a
+// background worker's daemon `needs` (the decision it states), then the last thing it said. The
+// registry's generic waitingFor ("input needed" / "permission prompt") is never a candidate — it
+// would shadow both (fetchAgents keeps it out of `needs`). Only the first line: a question carries
+// its numbered options on the lines below (formatBlockedPrompt / pendingDialogFromScreen put the
+// question first), and those belong to the reply popover (replyPreviewText), not the card.
+func blockedPreviewText(_ row: AgentRow) -> String? {
+    [row.question, row.needs, row.lastMessage].lazy
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }?
+        .split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
+}
+
+// The reply popover's text, in the same spirit as blockedPreviewText but with this Mac's own
+// transcript reads in front: the transcript's question, the row's question (a remote row's came over
+// the wire), the daemon's needs, the transcript's last text, then the row's lastMessage — the only
+// account a REMOTE row with no question has (no transcript here). nil = the caller's "couldn't read".
+// The questions arrive whole (question + numbered options). lastMessage is NOT whole: lastMessageFor
+// collapses it to its first line (≤160 chars) for the card, so a remote row that reaches it shows one
+// line — which only happens when the serving Mac had no question (the viewer logs that case once,
+// remoteQuestionGaps).
+func replyPreviewText(_ row: AgentRow, transcriptQuestion: String?, transcriptLast: String?) -> String? {
+    [transcriptQuestion, row.question, row.needs, transcriptLast, row.lastMessage].lazy
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+}
+
+// A blocked row's question: the transcript's record when it exists; else a fresh read of the pane's
+// screen; else the text already found in this blocked episode (`since` = the row's statusSince — a
+// new episode never reuses an old text). An interactive session writes the AskUserQuestion record
+// only once it is answered (CLI 2.1.353 — CLAUDE.md landmine list), so the screen is the only source.
+// The cache is only a fallback for a failed capture, never preferred: question B can replace A
+// between two refreshes (waiting→busy→waiting) without statusSince moving, so a cache hit could be
+// A's stale text. `screen` is nil-returning for rows without a Rex pane, so the cost stays bounded
+// to blocked Rex rows.
+func resolveBlockedQuestion(cached: (since: Date, text: String)?, since: Date,
+                            transcript: () -> String?, screen: () -> String?) -> String? {
+    if let t = transcript() { return t }
+    if let s = screen() { return s }
+    if let c = cached, c.since == since { return c.text }
+    return nil
 }
 
 // What the brand bar's minimize button does (⚙ menu, defaults `minimizeAction`). menuBar hides
@@ -857,8 +927,10 @@ func minimizeButtonHidesHUD(minimized: Bool, action: MinimizeAction) -> Bool {
 // says so: a plain 🅿 chip while freshly parked, escalating to the parked duration plus a stop nudge
 // once it has sat ≥30min. A working background agent is busy, not parked; a pid-less background row
 // is a finished record with nothing running to point at.
+// A remote row has no pid here — its hasProcess flag stands in for it.
 func parkedChip(_ row: AgentRow, now: Date = Date()) -> (label: String, color: NSColor)? {
-    guard row.isBackground, row.pid != nil, row.status == "idle" else { return nil }
+    let hasProcess = row.remoteHost == nil ? row.pid != nil : row.remoteHasProcess == true
+    guard row.isBackground, hasProcess, row.status == "idle" else { return nil }
     let parked = now.timeIntervalSince(row.statusSince)
     // Text only — the chip's leading parkingsign symbol is added by the UI (tinyChip(symbol:)).
     return parked >= 1800
@@ -870,11 +942,15 @@ func parkedChip(_ row: AgentRow, now: Date = Date()) -> (label: String, color: N
 // records (`removableRecord`) that only `claude attach` / `claude rm` can act on (2026-07-09).
 // The board draws `live` as its usual tree and folds `records` into one archive lane below it, so a
 // dead record never sits next to a live done/idle card pretending to be reachable.
+// Another Mac's record folds too (by its hasProcess flag — removableRecord stays local-only, since
+// `claude rm` here can't reach it); an older peer that doesn't send the flag stays live.
 func partitionRecords(_ rows: [AgentRow]) -> (live: [AgentRow], records: [AgentRow]) {
     var live: [AgentRow] = []
     var records: [AgentRow] = []
     for row in rows {
-        if removableRecord(row) != nil { records.append(row) } else { live.append(row) }
+        let finished = row.remoteHost == nil ? removableRecord(row) != nil
+                                             : row.isBackground && row.remoteHasProcess == false
+        if finished { records.append(row) } else { live.append(row) }
     }
     return (live, records)
 }
@@ -1096,7 +1172,7 @@ func groupByRepo(_ rows: [AgentRow]) -> [RepoSection] {
         let header: String?
         if let main = rs.first(where: { !$0.isWorktree && $0.repoName != nil }) {
             header = main.repoName
-        } else if let repoKey = rs.first?.repoKey {
+        } else if let repoKey = rs.first?.repoKey, !repoKey.hasSuffix(":\(otherSectionKey)") {   // a remote host's repo-less "other"
             let name = (repoKey as NSString).lastPathComponent
             header = name == ".git"
                 ? ((repoKey as NSString).deletingLastPathComponent as NSString).lastPathComponent

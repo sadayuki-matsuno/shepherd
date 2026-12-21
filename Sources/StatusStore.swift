@@ -128,6 +128,29 @@ func lastMessageFor(cwd: String, sessionId: String, updatedAt: Date?) -> String?
     return msg.isEmpty ? nil : msg
 }
 
+// key: session id. The question found for the session's current blocked episode (the statusSince it
+// was read under), so a one-time screen read survives the refreshes that follow. Guarded by factsLock.
+var blockedQuestionCache: [String: (since: Date, text: String)] = [:]
+
+// A blocked row's question (resolveBlockedQuestion), cached per episode. `screen` returns the pane's
+// raw screen text (parsed here by pendingDialogFromScreen) — called only when neither the transcript
+// has it (this episode's cache is only the fallback for a failed capture). Called from buildRow
+// and from BoardServer's re-read, never under factsLock.
+func blockedQuestion(sessionId: String, cwd: String, since: Date, screen: () -> String?) -> String? {
+    factsLock.lock()
+    let cached = blockedQuestionCache[sessionId]
+    factsLock.unlock()
+    let q = resolveBlockedQuestion(cached: cached, since: since,
+                                   transcript: { blockedPromptFromTranscript(cwd: cwd, sessionId: sessionId) },
+                                   screen: { screen().flatMap(pendingDialogFromScreen) })
+    if let q {
+        factsLock.lock()
+        blockedQuestionCache[sessionId] = (since, q)
+        factsLock.unlock()
+    }
+    return q
+}
+
 // Is a pid still around? (A permission error means "alive, not ours to signal".)
 func pidAlive(_ pid: Int32) -> Bool {
     if kill(pid, 0) == 0 { return true }

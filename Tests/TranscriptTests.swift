@@ -811,6 +811,18 @@ func runTranscriptTests() {
                   "a question buried under a newer assistant turn is not pending — never show a stale question")
     }
 
+    test("blockedPromptFromTranscript: an already-answered question is not pending (A answered, then B unflushed)") {
+        let cwd = "/tmp/proj-blocked-answered"
+        let qA = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"qA","input":{"questions":[{"question":"A?","options":[{"label":"yes"}]}]}}]}}"#
+        let answerA = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"qA","content":"yes"}]}}"#
+        writeTranscript(cwd: cwd, sessionId: "ans1", lines: [qA, answerA])
+        expectNil(blockedPromptFromTranscript(cwd: cwd, sessionId: "ans1"),
+                  "B is on screen but not yet in the transcript — the newest record is A's answered question, never show it")
+        let qB = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"qB","input":{"questions":[{"question":"B?","options":[{"label":"no"}]}]}}]}}"#
+        writeTranscript(cwd: cwd, sessionId: "ans2", lines: [qA, answerA, qB])
+        expectEq(blockedPromptFromTranscript(cwd: cwd, sessionId: "ans2"), "B?\n  1. no", "a really pending question still reads")
+    }
+
     // MARK: shell / monitor marks. Fixture shapes copied from real transcripts (2026-10-08/09):
     // Monitor's tool_result carries toolUseResult {taskId,timeoutMs,persistent}; its end is a
     // <task-notification> with <status> (mid-stream events have none); TaskStop's result carries

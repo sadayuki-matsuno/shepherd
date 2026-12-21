@@ -145,6 +145,10 @@ extension AppDelegate {
         inner.orientation = .vertical
         inner.alignment = .leading
         inner.spacing = 3
+        // Hug the content (999, not the stack default 250): a default stack yields to any outside
+        // pull above 250 and pads the difference as blank space after its last view — a card in a
+        // short column grew to its tallest sibling column with nothing under the title (2026-12-21).
+        inner.setHuggingPriority(NSLayoutConstraint.Priority(999), for: .vertical)
         inner.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(inner)
         // Attention states carry a 19px status banner across the card's top (v7) — the content
@@ -477,10 +481,10 @@ extension AppDelegate {
         // result" utterance rows are gone — the card is title + meta + gauge. A blocked agent still
         // gets its pending question as a one-line "? …" preview (behind showBlockedQuestion), since
         // that's what tells you what it's asking. Reply (⌘-click / menu) is independent of this.
-        // A background worker's `needs` leads: cc-daemon states the decision it wants ("confirm the
-        // marking style … or provide direction") where lastMessage is only the tail of what it said.
-        if showBlockedQuestion, row.status == "blocked",
-           let lm = row.needs ?? row.lastMessage, !lm.isEmpty {
+        // The real question leads, then a background worker's `needs` (cc-daemon states the decision
+        // it wants — "confirm the marking style … or provide direction"), then lastMessage, only the
+        // tail of what it said (blockedPreviewText).
+        if showBlockedQuestion, row.status == "blocked", let lm = blockedPreviewText(row) {
             let last = makeLabel("? " + lm, size: 11.5, weight: .semibold, color: Cat.peach)
             last.lineBreakMode = .byTruncatingTail
             last.maximumNumberOfLines = 1
@@ -715,7 +719,7 @@ extension AppDelegate {
                     ?? familyChildren.first { $0.status == "working" }
                 if let u = urgent {
                     let isQ = u.status == "blocked"
-                    let hl = makeLabel((isQ ? "? " : "") + (u.needs ?? u.lastMessage ?? u.activity ?? u.label),
+                    let hl = makeLabel((isQ ? "? " : "") + ((isQ ? blockedPreviewText(u) : nil) ?? u.lastMessage ?? u.activity ?? u.label),
                                        size: 10.5, color: isQ ? Cat.peach : Cat.subtext)
                     hl.lineBreakMode = .byTruncatingTail
                     content.addArrangedSubview(hl)
@@ -918,6 +922,26 @@ extension AppDelegate {
     // ⌘-click on a blocked, sendable card jumps straight to the reply box (D2); right-click opens
     // the context menu (D1); file drop sends to the session (D3, unchanged).
     func wireCardActions(_ card: RowView, row: AgentRow) {
+        if let host = row.remoteHost {
+            // Another Mac's session (Rex stage 2): click focuses its Rex pane there, ⌘-click / the
+            // menu replies; no file drop (the paths would be this Mac's), no stop / capture.
+            if row.rexPane != nil {
+                card.onClick = { [weak self] in self?.openRow(row) }
+                card.toolTip = L("\(host) のセッション。クリック: Rex でペインを開く / 右クリック: メニュー",
+                                 "a session on \(host). click: focus its pane in Rex / right-click: menu")
+            } else {
+                card.toolTip = L("\(host) のセッション（Rex のペインではないため、ここからは開けません）",
+                                 "a session on \(host) — not in a Rex pane, so it can't be opened from here")
+            }
+            if row.status == "blocked", row.replyable {
+                card.onCmdClick = { [weak self, weak card] in if let c = card { self?.showReply(for: row, from: c) } }
+            }
+            card.menuProvider = { [weak self, weak card] in
+                guard let self = self, let card = card else { return nil }
+                return self.buildCardMenu(for: row, anchor: card)
+            }
+            return
+        }
         if row.backend == .zellij {
             card.onClick = { [weak self] in self?.openRow(row) }
             card.toolTip = L("クリック: zellij を開く / 右クリック: メニュー", "click: attach zellij / right-click: menu")
@@ -1002,7 +1026,8 @@ extension AppDelegate {
         } else if row.backend == .vscode {
             let editor = editorDisplayName(row.editorBundleId)
             menu.addItem(ClosureMenuItem(L("\(editor) で開く ↗", "Open in \(editor) ↗")) { [weak self] in self?.openRow(row) })
-        } else if row.isBackground {
+        } else if row.isBackground, row.remoteHost == nil {
+            // (another Mac's worker: `claude attach` is meaningless here and openRow returns early)
             let id = shortSessionId(row.sessionId)
             menu.addItem(ClosureMenuItem(L("attach で開く ↗", "Attach ↗")) { [weak self] in self?.openRow(row) })
             menu.addItem(ClosureMenuItem(L("claude attach \(id) をコピー", "Copy `claude attach \(id)`")) {
@@ -1019,7 +1044,9 @@ extension AppDelegate {
         } else if let prLink = row.links.first(where: { $0.label == "PR" }), let url = URL(string: prLink.url) {
             menu.addItem(ClosureMenuItem(L("PR を開く ↗", "Open PR ↗")) { NSWorkspace.shared.open(url) })
         }
-        if sendable {
+        // Remote-control / capture act on this Mac's screen and the session's own process — not for
+        // another Mac's row (Rex stage 2: display, click and reply only).
+        if sendable, row.remoteHost == nil {
             menu.addItem(ClosureMenuItem(L("遠隔操作（/remote-control）", "Remote-control")) { [weak self] in self?.remoteControlRow(row) })
             menu.addItem(ClosureMenuItem(L("範囲を撮影して送る", "Capture a region & send")) { [weak self] in self?.captureAndSendRow(row) })
         }
@@ -1028,7 +1055,7 @@ extension AppDelegate {
         // Mirrors repoGroupKey (Models.swift): repo identity, header (= repoName), else the shared
         // "other" section — a row-derived key would never match the section's.
         let key = row.repoKey ?? row.repoName ?? otherSectionKey
-        if manualLayout.contains(where: { $0.key == key }) {
+        if row.remoteHost == nil, manualLayout.contains(where: { $0.key == key }) {
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(L("自動配置に戻す", "Reset to auto layout")) { [weak self] in
                 self?.clearManual(key)
@@ -1059,7 +1086,7 @@ extension AppDelegate {
         // A background worker in another config dir has no daemon we can reach (closeMethod returns
         // .unavailable for it), which would otherwise leave the menu silently short of a Stop item —
         // say why instead, the same way the uncommitted-changes refusal does.
-        if closeTitle == nil, finished, row.isBackground, let configDir = row.configDir {
+        if closeTitle == nil, finished, row.isBackground, row.remoteHost == nil, let configDir = row.configDir {
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(L("バックグラウンドを停止（非対応）", "Stop background agent (unavailable)")) { [weak self] in
                 let name = configDirLabel(configDir)

@@ -92,12 +92,12 @@ extension AppDelegate {
         } else if let err = sessionError {
             header.addArrangedSubview(pill(err, color: Cat.red))
         } else if let rows = rows {
-            let blocked = rows.filter { $0.status == "blocked" }.count
-            let working = rows.filter { $0.status == "working" }.count
+            // Local + the other Macs' current rows — the same count as the menu-bar badge.
+            let (blocked, working, total) = headerStatusCounts(local: rows, remote: applyFilter(displayedRemoteRows))
             if blocked > 0 { header.addArrangedSubview(pill(L("応答待ち \(blocked)", "needs input \(blocked)"), color: Cat.peach)) }
             if working > 0 { header.addArrangedSubview(pill(L("作業中 \(working)", "working \(working)"), color: Cat.green)) }
             if blocked == 0 && working == 0 {
-                header.addArrangedSubview(pill(rows.isEmpty ? L("agent なし", "no agents") : L("すべて待機", "all idle"), color: Cat.overlay))
+                header.addArrangedSubview(pill(total == 0 ? L("agent なし", "no agents") : L("すべて待機", "all idle"), color: Cat.overlay))
             }
         }
 

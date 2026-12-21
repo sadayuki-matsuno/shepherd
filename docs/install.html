@@ -83,11 +83,13 @@
       <li><strong>macOS 13+</strong></li>
       <li><strong>Xcode Command Line Tools</strong> to build: <code>xcode-select --install</code></li>
       <li>Optional: <a href="https://ghostty.org">Ghostty</a> as the preferred terminal (falls back to Terminal.app), <code>gh</code> for PR badges, an Elgato Stream Deck if you have one</li>
+      <li>Optional, to see sessions on other Macs (<a href="board.html#remote">Other Macs</a>): Rex hosts, and <a href="https://tailscale.com">Tailscale</a> with its CLI available on every Mac (<code>/usr/local/bin/tailscale</code> or the app's own binary), all signed in as the same Tailscale user, with Shepherd running on each</li>
     </ul>
     <ul lang="ja">
       <li><strong>macOS 13+</strong></li>
       <li>ビルドに <strong>Xcode Command Line Tools</strong> が必要: <code>xcode-select --install</code></li>
       <li>任意: 優先ターミナルとして <a href="https://ghostty.org">Ghostty</a>（無ければ Terminal.app にフォールバック）、PR バッジ用の <code>gh</code>、お持ちなら Elgato Stream Deck</li>
+      <li>任意（別の Mac のセッションを見る場合・<a href="board.html#remote">別の Mac</a>）: Rex のホスト登録と、各 Mac で CLI が使える <a href="https://tailscale.com">Tailscale</a>（<code>/usr/local/bin/tailscale</code> またはアプリ本体のバイナリ）。すべての Mac が同じ Tailscale ユーザーでログインし、それぞれで Shepherd が動いていること</li>
     </ul>
     <p lang="en">No Xcode project, no SwiftPM, no runtime dependencies — <code>build.sh</code> is a plain <code>swiftc</code> invocation.</p>
     <p lang="ja">Xcode プロジェクトなし、SwiftPM なし、実行時依存なし — <code>build.sh</code> は素の <code>swiftc</code> 呼び出しです。</p>
@@ -137,11 +139,13 @@
     <ul lang="en">
       <li>Any Claude Code session already running shows up immediately — there is nothing to register. If the board is empty, start a <code>claude</code> session anywhere and watch the card appear.</li>
       <li>The first time you <strong>click a card to jump</strong> into a terminal, macOS asks for an automation consent (Shepherd → Ghostty/Terminal). Allow it — that's how Shepherd focuses the right window.</li>
+      <li>If the macOS firewall is on and Tailscale is running, macOS asks once whether Shepherd may accept incoming network connections. Allow it if you want other Macs to see this Mac's sessions (only the same Tailscale user's devices are admitted).</li>
       <li>To update later: <code>git pull &amp;&amp; ./build.sh</code>, then quit and relaunch Shepherd.</li>
     </ul>
     <ul lang="ja">
       <li>すでに動いている Claude Code セッションはすぐに表示されます — 登録操作は不要です。盤面が空なら、どこかで <code>claude</code> セッションを起動してカードが現れるのを確認してください。</li>
       <li>初めて<strong>カードをクリックしてターミナルへジャンプ</strong>する際、macOS が自動化の許可ダイアログ（Shepherd → Ghostty/Terminal）を表示します。許可してください — これによって Shepherd が正しいウィンドウにフォーカスできます。</li>
+      <li>macOS のファイアウォールが有効で Tailscale が動いていると、Shepherd が受信接続を受け付けてよいかを1回だけ聞かれます。別の Mac からこの Mac のセッションを見たい場合は許可してください（受け付けるのは同じ Tailscale ユーザーのデバイスだけです）。</li>
       <li>後で更新するには: <code>git pull &amp;&amp; ./build.sh</code> を実行し、Shepherd を終了して再起動してください。</li>
     </ul>
 

@@ -2,7 +2,8 @@ import AppKit
 
 // メニューバー常駐アイコン（NSStatusItem）。常に出しておき、クリックで HUD の表示/非表示を
 // トグルする（位置・サイズは orderOut / orderFrontRegardless なので保持される）。バッジは
-// attentionCount（Models.swift・テスト済み）＝ローカルの blocked ＋ routine の承認待ち。
+// attentionCount（Models.swift・テスト済み）＝ローカル＋他の Mac の現在の行の blocked ＋ routine の承認待ち
+// （ヘッダー・ストリップのピルも headerStatusCounts で同じ母集団を数える）。
 // 件数の更新は canRebuildNow() と無関係に呼ぶ — ポップオーバー表示中でも、HUD を隠していても
 // メニューバーの数字は止めない（refresh 完了・routines 取得完了・rebuild のそれぞれから）。
 // 非表示状態は永続化しない（起動時は常に HUD を出す）。
@@ -36,7 +37,9 @@ extension AppDelegate {
         guard let button = statusItem?.button else { return }
         if statusHoverPanel != nil { fillStatusHover() }
         // ヘッダーの「応答待ち」ピルと同じ 24h フィルタ後の rows で数える（盤面と数字を揃える）。
-        let count = attentionCount(rows: applyFilter(lastRows ?? []), routines: displayedRoutines)
+        // Other Macs' current (non-stale) rows count too — a blocked session there is the point of
+        // watching it.
+        let count = attentionCount(rows: applyFilter((lastRows ?? []) + displayedRemoteRows), routines: displayedRoutines)
         guard count != statusItemCount else { return }
         statusItemCount = count
         let mark = (markIcon?.copy() as? NSImage) ?? NSImage()

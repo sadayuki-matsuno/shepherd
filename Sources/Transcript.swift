@@ -553,8 +553,13 @@ func formatBlockedPrompt(name: String, input: [String: Any]) -> String? {
 // AskUserQuestion / ExitPlanMode (say, a tool call stuck at a permission prompt), this returns nil
 // and the caller previews the last assistant text instead — conservative, never shows a stale
 // question from an earlier turn.
+//
+// The newest record must also be truly pending (blockedState == .pending: no user turn after it).
+// CLI 2.1.353 writes an interactive AskUserQuestion only once it is answered, so in a new blocked
+// episode the newest assistant record can be the PREVIOUS, already-answered question (A answered,
+// then B asked with no text between) — showing that would hide the real B on screen.
 func blockedPromptFromTranscript(cwd: String, sessionId: String) -> String? {
-    guard !cwd.isEmpty, !sessionId.isEmpty else { return nil }
+    guard !cwd.isEmpty, !sessionId.isEmpty, blockedState(cwd: cwd, sessionId: sessionId) == .pending else { return nil }
     let dir = transcriptDir(cwd: cwd, sessionId: sessionId)
     let path = (dir as NSString).appendingPathComponent("\(sessionId).jsonl")
     guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
