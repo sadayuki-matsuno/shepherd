@@ -179,9 +179,27 @@ func processTable() -> [Int32: (ppid: Int32, comm: String)] {
 // inherit) can't redirect it. --autostart=false: rex otherwise starts a server on its personal
 // socket when none is running, and a board refresh must never spawn one.
 @discardableResult
-func rexCommand(_ args: [String], server: String?) -> String? {
+func rexCommand(_ args: [String], server: String?, timeout: TimeInterval = 10) -> String? {
     guard let rex = rexBin else { return nil }
-    return runCommand([rex, "--autostart=false"] + args, extraEnv: server.map { ["REX_SERVER": $0] } ?? [:])
+    return runCommand([rex, "--autostart=false"] + args,
+                      extraEnv: server.map { ["REX_SERVER": $0] } ?? [:], timeout: timeout)
+}
+
+// Stale-while-error merge for the per-session live-block listing. `listed` holds only the sessions
+// whose `rex block ls -s` succeeded (a missing key = that call failed); those replace the cache,
+// failed ones reuse their cached blocks (so a transient failure doesn't flip the session's rows
+// from .rex to .other), and sessions absent from `sessions` (the successful `rex ls`) are dropped.
+func mergeRexSessionBlocks(cached: [String: [String: String?]], sessions: [String],
+                           listed: [String: [String: String?]])
+    -> (live: [String: String?], cache: [String: [String: String?]]) {
+    var cache: [String: [String: String?]] = [:]
+    var live: [String: String?] = [:]
+    for session in sessions {
+        guard let blocks = listed[session] ?? cached[session] else { continue }
+        cache[session] = blocks
+        live.merge(blocks) { a, _ in a }
+    }
+    return (live, cache)
 }
 
 // `rex ls --json` (`{"sessions":[{session_id, label}]}`) → every session id. `rex block ls --json`

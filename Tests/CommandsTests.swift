@@ -320,6 +320,34 @@ func runCommandsTests() {
         expectNil(parseRexSessions("{\"other\":1}"), "unknown shape → nil")
     }
 
+    test("mergeRexSessionBlocks: a failed session keeps its cached blocks; gone sessions drop") {
+        let cached: [String: [String: String?]] = [
+            "s1": ["block:a": "window:1"],
+            "s2": ["block:b": "window:2"],
+            "gone": ["block:z": nil],
+        ]
+        // s1 listed fresh (block:a closed, block:c opened), s2 failed (nil), "gone" not in rex ls,
+        // s3 is new and listed.
+        let merged = mergeRexSessionBlocks(
+            cached: cached, sessions: ["s1", "s2", "s3"],
+            listed: ["s1": ["block:c": "window:3"], "s3": ["block:d": nil]])
+        expectEq(merged.cache["s1"]?.keys.sorted(), ["block:c"], "fresh listing replaces the cache")
+        expectEq(merged.cache["s2"]?["block:b"], "window:2", "failed listing reuses the cached blocks")
+        expectNil(merged.cache["gone"], "session absent from rex ls is dropped")
+        expect(merged.cache["s3"]?.keys.contains("block:d") == true, "new session is cached")
+        expectEq(merged.live.keys.sorted(), ["block:b", "block:c", "block:d"], "live = union")
+        expectEq(merged.live["block:b"], "window:2")
+    }
+
+    test("mergeRexSessionBlocks: failed session with no cache contributes nothing; empty listing is an answer") {
+        let merged = mergeRexSessionBlocks(
+            cached: ["s2": ["block:old": nil]], sessions: ["s1", "s2", "s3"],
+            listed: ["s2": [:]])
+        expectEq(merged.live.count, 0, "s1/s3 failed with no cache; s2 listed empty overrides its cache")
+        expectNil(merged.cache["s1"], "no entry invented for a never-listed session")
+        expectEq(merged.cache["s2"]?.count, 0)
+    }
+
     test("rexLocalAppClient: the app client on this Mac, not a remote one or a CLI") {
         let json = """
         {"clients":[

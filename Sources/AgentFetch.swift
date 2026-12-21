@@ -12,6 +12,11 @@ import Foundation
 //     spawned it. One `ps` for every row.
 // Everything else (model, context %, deliverable links, title, subagents, API errors) comes out of
 // the transcript. Each source is additive: any of them can be missing and the board degrades.
+// Last good per-session Rex block listings, keyed by REX_SERVER ("" = default) then session id.
+// Own lock: fetchAgents may already hold factsLock (non-recursive); subprocess IO stays outside it.
+private var rexBlocksCache: [String: [String: [String: String?]]] = [:]
+private let rexBlocksCacheLock = NSLock()
+
 func fetchAgents() -> [AgentRow] {
     var claudeEntries: [ClaudeAgentEntry] = []
     let probe = DispatchGroup()
@@ -85,24 +90,36 @@ func fetchAgents() -> [AgentRow] {
         }) ? processTable() : [:]
 
     // Live Rex blocks, per distinct REX_SERVER per refresh (`rex ls` for the sessions, then one
-    // `rex block ls -s` per session — it lists exactly one session), and only when some session
-    // carries REX_BLOCK. A session that fails to list just contributes nothing. A pane's REX_BLOCK is inherited by anything started from it, so
-    // only a block its server lists right now counts as a home (resolveBackend). rex missing /
-    // server down → no entries → those rows fall back to .other.
+    // `rex block ls -s` per session — it lists exactly one session, run in parallel with a short
+    // timeout so a wedged server costs ~one timeout, not N), and only when some session carries
+    // REX_BLOCK. A pane's REX_BLOCK is inherited by anything started from it, so only a block its
+    // server lists right now counts as a home (resolveBackend). A session whose listing fails
+    // reuses its last good blocks (mergeRexSessionBlocks). If `rex ls` itself fails the server is
+    // treated as down — no entries, cache for it dropped — because a down server really has no
+    // live blocks; reusing the cache would keep rows on a dead pane.
     // (A `let`: the concurrent row builders below read it.)
     let rexBlocks: [String: String?] = {
         var live: [String: String?] = [:]
         let servers = Set(envs.values.compactMap { $0["REX_BLOCK"] != nil ? ($0["REX_SERVER"] ?? "") : nil })
         for server in servers {
-            let server = server.isEmpty ? nil : server
-            guard let out = rexCommand(["ls", "--json"], server: server),
-                  let sessions = parseRexSessions(out) else { continue }
-            for session in sessions {
-                if let out = rexCommand(["block", "ls", "-s", session, "--json"], server: server),
-                   let blocks = parseRexBlocks(out) {
-                    live.merge(blocks) { a, _ in a }
-                }
+            let serverArg = server.isEmpty ? nil : server
+            guard let out = rexCommand(["ls", "--json"], server: serverArg, timeout: 5),
+                  let sessions = parseRexSessions(out) else {
+                rexBlocksCacheLock.lock(); rexBlocksCache[server] = nil; rexBlocksCacheLock.unlock()
+                continue
             }
+            var listed: [String: [String: String?]] = [:]
+            let listedLock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: sessions.count) { i in
+                guard let out = rexCommand(["block", "ls", "-s", sessions[i], "--json"], server: serverArg, timeout: 5),
+                      let blocks = parseRexBlocks(out) else { return }
+                listedLock.lock(); listed[sessions[i]] = blocks; listedLock.unlock()
+            }
+            rexBlocksCacheLock.lock()
+            let merged = mergeRexSessionBlocks(cached: rexBlocksCache[server] ?? [:], sessions: sessions, listed: listed)
+            rexBlocksCache[server] = merged.cache
+            rexBlocksCacheLock.unlock()
+            live.merge(merged.live) { a, _ in a }
         }
         return live
     }()
