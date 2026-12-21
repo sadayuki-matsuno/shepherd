@@ -12,6 +12,14 @@ mkdir -p build
 swiftc -swift-version 5 WhistleCore/*.swift CoreTests/*.swift -o build/whistle-core-tests
 ./build/whistle-core-tests
 if [ "${SKIP_UI_TYPECHECK:-}" = "" ]; then
-  swiftc -swift-version 5 -typecheck -target arm64-apple-macos26.0 WhistleCore/*.swift Whistle/*.swift
-  echo "UI typecheck (macOS SDK) OK"
+  # A macOS 26 SDK: from the 27 SDK on, SwiftUI's @State is a macro whose plugin (SwiftUIMacros)
+  # ships only with Xcode, so the Command Line Tools can't expand it.
+  SDK=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk 2>/dev/null | sort | tail -1 || true)
+  if [ -n "$SDK" ]; then
+    swiftc -sdk "$SDK" -swift-version 5 -parse-as-library -typecheck -target arm64-apple-macos26.0 \
+      WhistleCore/*.swift Whistle/*.swift
+    echo "UI typecheck (macOS SDK $(basename "$SDK")) OK"
+  else
+    echo "UI typecheck skipped: no macOS 26 SDK in the Command Line Tools"
+  fi
 fi
