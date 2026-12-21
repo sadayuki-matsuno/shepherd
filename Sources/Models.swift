@@ -1140,7 +1140,7 @@ func groupByRepo(_ rows: [AgentRow]) -> [RepoSection] {
         let header: String?
         if let main = rs.first(where: { !$0.isWorktree && $0.repoName != nil }) {
             header = main.repoName
-        } else if let repoKey = rs.first?.repoKey {
+        } else if let repoKey = rs.first?.repoKey, !repoKey.hasSuffix(":\(otherSectionKey)") {   // a remote host's repo-less "other"
             let name = (repoKey as NSString).lastPathComponent
             header = name == ".git"
                 ? ((repoKey as NSString).deletingLastPathComponent as NSString).lastPathComponent

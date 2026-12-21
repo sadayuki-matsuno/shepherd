@@ -187,6 +187,22 @@ func runBoardTests() {
         expect(closeMethod(for: r) == .unavailable, "a remote session can't be stopped from here")
     }
 
+    test("remote rows outside a git repo get a host-namespaced key, never the shared local \"other\" key") {
+        let row: [String: Any] = ["sessionId": "n1", "status": "idle", "cwd": "/tmp/scratch"]
+        guard case .snapshot(_, _, let remoteRows)? = parseBoardLine(boardLine(["proto": 1, "type": "snapshot", "rows": [row]]), via: "studio") else {
+            expect(false, "snapshot expected"); return
+        }
+        guard let remote = remoteRows.first else { expect(false, "row expected"); return }
+        expect(remote.repoKey != nil && remote.repoKey != otherSectionKey && remote.repoKey?.contains("studio") == true,
+               "a repo-less remote row is keyed per host")
+        let local = makeRow(sessionId: "l1", status: "idle")
+        let sections = groupByRepo([local, remote])
+        expectEq(sections.count, 2, "the local other-section and the remote one stay separate")
+        expect(Set(sections.map(repoGroupKey)).count == 2, "their placement keys differ")
+        let remoteSection = sections.first { $0.rows.contains { $0.remoteHost != nil } }
+        expectNil(remoteSection?.header, "no \"rex-host:…\" gibberish as a column title")
+    }
+
     test("blockedPreviewText: the real question, then the daemon's needs, then lastMessage; blanks skipped") {
         var r = makeRow(sessionId: "p1", status: "blocked")
         r.lastMessage = "Which option?"

@@ -1026,7 +1026,8 @@ extension AppDelegate {
         } else if row.backend == .vscode {
             let editor = editorDisplayName(row.editorBundleId)
             menu.addItem(ClosureMenuItem(L("\(editor) で開く ↗", "Open in \(editor) ↗")) { [weak self] in self?.openRow(row) })
-        } else if row.isBackground {
+        } else if row.isBackground, row.remoteHost == nil {
+            // (another Mac's worker: `claude attach` is meaningless here and openRow returns early)
             let id = shortSessionId(row.sessionId)
             menu.addItem(ClosureMenuItem(L("attach で開く ↗", "Attach ↗")) { [weak self] in self?.openRow(row) })
             menu.addItem(ClosureMenuItem(L("claude attach \(id) をコピー", "Copy `claude attach \(id)`")) {
@@ -1054,7 +1055,7 @@ extension AppDelegate {
         // Mirrors repoGroupKey (Models.swift): repo identity, header (= repoName), else the shared
         // "other" section — a row-derived key would never match the section's.
         let key = row.repoKey ?? row.repoName ?? otherSectionKey
-        if manualLayout.contains(where: { $0.key == key }) {
+        if row.remoteHost == nil, manualLayout.contains(where: { $0.key == key }) {
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(L("自動配置に戻す", "Reset to auto layout")) { [weak self] in
                 self?.clearManual(key)
@@ -1085,7 +1086,7 @@ extension AppDelegate {
         // A background worker in another config dir has no daemon we can reach (closeMethod returns
         // .unavailable for it), which would otherwise leave the menu silently short of a Stop item —
         // say why instead, the same way the uncommitted-changes refusal does.
-        if closeTitle == nil, finished, row.isBackground, let configDir = row.configDir {
+        if closeTitle == nil, finished, row.isBackground, row.remoteHost == nil, let configDir = row.configDir {
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(L("バックグラウンドを停止（非対応）", "Stop background agent (unavailable)")) { [weak self] in
                 let name = configDirLabel(configDir)

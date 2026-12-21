@@ -204,7 +204,7 @@ private func remoteRow(_ o: [String: Any], host: String) -> AgentRow? {
                        label: s("label") ?? dirName, cwd: cwd, dirName: dirName, dirPath: s("dirPath") ?? dirName,
                        branch: s("branch"), changedFiles: o["changedFiles"] as? Int, issueNo: o["issueNo"] as? Int,
                        prNo: o["prNo"] as? Int, prUrl: s("prUrl"), ciState: ci,
-                       repoKey: s("repoKey").map { "rex-host:\(host):\($0)" }, repoName: s("repoName"),
+                       repoKey: "rex-host:\(host):" + (s("repoKey") ?? otherSectionKey), repoName: s("repoName"),
                        isWorktree: o["isWorktree"] as? Bool ?? false, activity: s("activity"), links: links,
                        statusSince: date(o["statusSince"]) ?? Date(),
                        // Only a Rex pane is reachable from here (`rex -S <host>`); a remote zellij /
