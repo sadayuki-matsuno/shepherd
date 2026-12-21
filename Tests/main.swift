@@ -11,6 +11,7 @@ runClaudeUsageTests()
 runUpdateCheckTests()
 runArtifactIndexTests()
 runRoutinesTests()
+runBoardTests()
 
 try? FileManager.default.removeItem(atPath: testTmpDir)
 

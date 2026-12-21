@@ -1,0 +1,380 @@
+import Foundation
+
+// Rex stage 2 (#39): the board socket protocol, remote rows, the relay's pure decisions, and the
+// Rex app-client match over Tailscale.
+
+private func richLocalRow() -> AgentRow {
+    let pane = RexPane(server: "unix:///Users/me/rex/server.sock", blockId: "block:b1", windowId: "window:w1")
+    let monitor = MonitorTask(taskId: "bt1", description: "watch CI", startedAt: Date(timeIntervalSince1970: 1_800_000_050),
+                              timeoutMs: 60_000, persistent: false)
+    return AgentRow(sessionId: "11111111-aaaa", model: modelInfo(from: "claude-opus-5-5"),
+                    advisor: modelInfo(from: "claude-fable-5"), contextPct: 0.42,
+                    permissionMode: "plan", status: "blocked", label: "shepherd-c3", cwd: "/Users/me/src/shepherd",
+                    dirName: "shepherd", dirPath: "src/shepherd", branch: "feat/x", changedFiles: 3, issueNo: 39,
+                    prNo: 40, prUrl: "https://github.com/o/r/pull/40", ciState: .fail,
+                    repoKey: "/Users/me/src/shepherd/.git", repoName: "shepherd", isWorktree: true,
+                    activity: "Implementing stage 2",
+                    links: [AgentLink(label: "Artifact", url: "https://claude.ai/a/1", favicon: "📊", title: "Report")],
+                    statusSince: Date(timeIntervalSince1970: 1_800_000_000), backend: .rex,
+                    zellijSession: "zs", zellijPaneId: "7", stale: false, parentSessionId: nil,
+                    subagents: [SubagentRecord(agentId: "a1", type: "Explore", name: "scout", working: true)],
+                    zellijSendable: true, updatedAt: Date(timeIntervalSince1970: 1_800_000_100),
+                    lastMessage: "Which option?", startedAt: Date(timeIntervalSince1970: 1_799_999_000),
+                    isBackground: false, pid: 4242, needs: "permission prompt", editorBundleId: "com.microsoft.VSCode",
+                    termProgram: "rex", entrypoint: "cli", configDir: "/Users/me/.claude-work", effort: "xhigh",
+                    fastMode: true, shellRunning: true, monitors: [monitor], contextWindowTokens: 1_000_000,
+                    rexPane: pane)
+}
+
+private func jsonObject(_ line: String) -> [String: Any]? {
+    line.data(using: .utf8).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+}
+
+// Read one newline-terminated line from a connected socket (test-side client).
+private func readLine(_ fd: Int32) -> String? {
+    var buf = [UInt8]()
+    var byte: UInt8 = 0
+    while read(fd, &byte, 1) == 1 {
+        if byte == 10 { return String(decoding: buf, as: UTF8.self) }
+        buf.append(byte)
+    }
+    return nil
+}
+
+private func connectUnix(_ path: String) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        let bytes = Array(path.utf8)
+        for (i, b) in bytes.enumerated() where i < raw.count - 1 { raw[i] = b }
+    }
+    let ok = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    if ok != 0 { close(fd); return nil }
+    var tv = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    return fd
+}
+
+private func send(_ fd: Int32, _ s: String) {
+    let bytes = Array((s + "\n").utf8)
+    _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, bytes.count) }
+}
+
+func runBoardTests() {
+    test("parseBoardRequest: cc-daemon style ops, proto checked") {
+        expectEq(parseBoardRequest("{\"proto\":1,\"op\":\"list\"}"), .list)
+        expectEq(parseBoardRequest("{\"op\":\"subscribe\",\"proto\":1}"), .subscribe)
+        expectEq(parseBoardRequest("{\"proto\":2,\"op\":\"list\"}"), .invalid("EPROTO"), "a future proto is refused")
+        expectEq(parseBoardRequest("{\"op\":\"list\"}"), .invalid("EPROTO"), "a missing proto is refused too")
+        expectEq(parseBoardRequest("{\"proto\":1,\"op\":\"kill\"}"), .invalid("EBADOP"))
+        expectEq(parseBoardRequest("hello"), .invalid("EBADREQ"))
+        let err = jsonObject(boardErrorLine("EPROTO"))
+        expectEq(err?["type"] as? String, "error")
+        expectEq(err?["error"] as? String, "EPROTO")
+        expectEq(err?["proto"] as? Int, 1)
+    }
+
+    test("boardRowsPayload: exposes the shared fields, drops the local-only ones") {
+        let payload = boardRowsPayload([richLocalRow()], questions: ["11111111-aaaa": "Pick A or B?"])
+        expectEq(payload.count, 1)
+        let r = payload.first ?? [:]
+        expectEq(r["sessionId"] as? String, "11111111-aaaa")
+        expectEq(r["status"] as? String, "blocked")
+        expectEq(r["label"] as? String, "shepherd-c3")
+        expectEq(r["activity"] as? String, "Implementing stage 2")
+        expectEq(r["model"] as? String, "claude-opus-5-5")
+        expectEq(r["effort"] as? String, "xhigh")
+        expectEq(r["contextPct"] as? Double, 0.42)
+        expectEq(r["branch"] as? String, "feat/x")
+        expectEq(r["changedFiles"] as? Int, 3)
+        expectEq(r["prNo"] as? Int, 40)
+        expectEq(r["ci"] as? String, "fail")
+        expectEq(r["question"] as? String, "Pick A or B?", "the blocked question rides along")
+        expectEq(r["needs"] as? String, "permission prompt")
+        expectEq(r["cwd"] as? String, "/Users/me/src/shepherd")
+        expectEq(r["lastMessage"] as? String, "Which option?")
+        expectEq((r["links"] as? [[String: Any]])?.first?["url"] as? String, "https://claude.ai/a/1")
+        expectEq((r["subagents"] as? [[String: Any]])?.first?["name"] as? String, "scout")
+        let pane = r["rexPane"] as? [String: Any]
+        expectEq(pane?["blockId"] as? String, "block:b1")
+        expectEq(pane?["windowId"] as? String, "window:w1")
+        expectNil(pane?["server"], "the pane's REX_SERVER is a path on this Mac — never exported")
+        expectEq(r["statusSince"] as? Double, 1_800_000_000)
+        for local in ["pid", "zellijSession", "zellijPaneId", "editorBundleId", "configDir"] {
+            expectNil(r[local], "\(local) is local-only")
+        }
+    }
+
+    test("boardRowsPayload: a remote row is never re-exported (no relay loops)") {
+        var remote = makeRow(sessionId: "r1", status: "working")
+        remote.remoteHost = "studio"
+        let payload = boardRowsPayload([makeRow(sessionId: "l1"), remote], questions: [:])
+        expectEq(payload.compactMap { $0["sessionId"] as? String }, ["l1"])
+    }
+
+    test("parseBoardLine: a snapshot round-trips into remote rows tagged with the viewing host label") {
+        let payload = boardRowsPayload([richLocalRow()], questions: ["11111111-aaaa": "Pick A or B?"])
+        let line = boardLine(["proto": 1, "type": "snapshot", "host": "studio.local", "at": 1_800_000_200.0,
+                              "rows": payload])
+        expect(!line.contains("\n"), "one line per message")
+        guard case .snapshot(let host, let at, let rows)? = parseBoardLine(line, via: "ma2no-mac-studio") else {
+            expect(false, "snapshot expected"); return
+        }
+        expectEq(host, "studio.local")
+        expectEq(at, Date(timeIntervalSince1970: 1_800_000_200))
+        expectEq(rows.count, 1)
+        guard let r = rows.first else { return }
+        expectEq(r.remoteHost, "ma2no-mac-studio")
+        expect(r.backend == .rex, "a pane on the remote server stays a rex row")
+        expectEq(r.rexPane, RexPane(server: nil, blockId: "block:b1", windowId: "window:w1", host: "ma2no-mac-studio"))
+        expect(r.sendable && r.replyable, "reply goes through `rex -S <host> send`")
+        expectEq(r.status, "blocked")
+        expectEq(r.model?.name, "OPUS")
+        expectEq(r.advisor?.name, "FABLE")
+        expectEq(r.contextPct, 0.42)
+        expectEq(r.contextWindowTokens, 1_000_000)
+        expectEq(r.effort, "xhigh")
+        expect(r.fastMode, "fast mode")
+        expectEq(r.permissionMode, "plan")
+        expectEq(r.branch, "feat/x")
+        expectEq(r.prNo, 40)
+        expect(r.ciState == .fail, "ci")
+        expectEq(r.needs, "Pick A or B?", "the question leads — it is what the card and reply popover show")
+        expectEq(r.lastMessage, "Which option?")
+        expectEq(r.links.first?.title, "Report")
+        expectEq(r.subagents.first?.name, "scout")
+        expect(r.subagents.first?.working == true, "subagent state")
+        expectEq(r.monitors.first?.taskId, "bt1")
+        expect(r.shellRunning, "shell mark")
+        expectEq(r.statusSince, Date(timeIntervalSince1970: 1_800_000_000))
+        expectEq(r.updatedAt, Date(timeIntervalSince1970: 1_800_000_100))
+        expectEq(r.repoName, "shepherd")
+        expect(r.repoKey != "/Users/me/src/shepherd/.git" && r.repoKey?.contains("ma2no-mac-studio") == true,
+               "repo grouping is namespaced per host — a same-path local repo must not merge with it")
+        expectNil(r.pid, "no pid crosses the wire")
+        expectNil(r.zellijSession)
+        expectNil(r.configDir)
+        expect(closeMethod(for: r) == .unavailable, "a remote session can't be stopped from here")
+    }
+
+    test("removableRecord: a remote background record is never `claude rm`-ed from here") {
+        var record = makeRow(sessionId: "b0000000-1111", status: "idle", isBackground: true)
+        expectEq(removableRecord(record), "b0000000", "local record: rm applies")
+        record.remoteHost = "studio"
+        expectNil(removableRecord(record), "remote: it isn't in this Mac's agent list")
+    }
+
+    test("parseBoardLine: non-rex remote rows are display-only; heartbeat / error / junk") {
+        var plain = makeRow(sessionId: "z1", status: "working", backend: .zellij)
+        plain.termProgram = "ghostty"
+        let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([plain], questions: [:])])
+        if case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "h") {
+            expect(rows.first?.backend == .other, "a remote zellij pane can't be reached from here")
+            expect(rows.first?.sendable == false && rows.first?.replyable == false, "nor typed into")
+        } else { expect(false, "snapshot expected") }
+        if case .heartbeat(let at)? = parseBoardLine(boardHeartbeatLine(at: Date(timeIntervalSince1970: 5)), via: "h") {
+            expectEq(at, Date(timeIntervalSince1970: 5))
+        } else { expect(false, "heartbeat expected") }
+        if case .error(let code)? = parseBoardLine(boardErrorLine("EPROTO"), via: "h") {
+            expectEq(code, "EPROTO")
+        } else { expect(false, "error expected") }
+        expectNil(parseBoardLine("garbage", via: "h"))
+        expectNil(parseBoardLine("{\"proto\":2,\"type\":\"snapshot\",\"rows\":[]}", via: "h"), "a future proto isn't guessed at")
+        let partial = "{\"proto\":1,\"type\":\"snapshot\",\"rows\":[{\"status\":\"idle\"},{\"sessionId\":\"ok\",\"status\":\"idle\"},7]}"
+        if case .snapshot(_, _, let rows)? = parseBoardLine(partial, via: "h") {
+            expectEq(rows.map { $0.sessionId }, ["ok"], "malformed rows are skipped, the rest kept")
+        } else { expect(false, "snapshot expected") }
+    }
+
+    test("remoteBoardStale: 90 s without any line dims the host's rows") {
+        let now = Date(timeIntervalSince1970: 1000)
+        expect(!remoteBoardStale(lastHeard: now.addingTimeInterval(-89), now: now), "fresh")
+        expect(remoteBoardStale(lastHeard: now.addingTimeInterval(-91), now: now), "stale")
+        expect(remoteBoardStale(lastHeard: nil, now: now), "never heard = stale")
+        expectEq(remoteBoardStaleAfter, 90)
+    }
+
+    test("fakeRemoteBoards: the screenshot seam builds tagged, invented rows") {
+        let boards = fakeRemoteBoards()
+        expect(!boards.isEmpty, "at least one fake host")
+        for b in boards {
+            expect(!b.rows.isEmpty, "rows for \(b.host)")
+            expect(b.rows.allSatisfy { $0.remoteHost == b.host }, "tagged with their host")
+        }
+        expect(boards.flatMap { $0.rows }.contains { $0.status == "blocked" }, "shows the blocked state")
+    }
+
+    test("parseRexHosts: rex hosts --json → labels (measured 2026-12-21)") {
+        let json = """
+        {"home":{"label":"","endpoint":"unix:///x","this_machine":true,"reached":true},
+         "hosts":[{"host":{"endpoints":["https://studio.ts.net"],"id":"host:1","label":"ma2no-mac-studio"},"from":"home","held":false},
+                  {"host":{"id":"host:2","label":""},"from":"home"},
+                  {"host":{"id":"host:3","label":"mini"},"from":"this_machine"}],
+         "warnings":[]}
+        """
+        expectEq(parseRexHosts(json), ["ma2no-mac-studio", "mini"])
+        expectEq(parseRexHosts("{\"hosts\":[]}"), [])
+        expectNil(parseRexHosts("nope"))
+    }
+
+    test("rexSessionId(labeled:): find the relay session in rex ls --json") {
+        let json = """
+        {"sessions":[{"session_id":"session:a","label":"polished-bay"},{"session_id":"session:r","label":"shepherd-relay"}]}
+        """
+        expectEq(rexSessionId(labeled: "shepherd-relay", in: json), "session:r")
+        expectNil(rexSessionId(labeled: "shepherd-relay", in: "{\"sessions\":[{\"session_id\":\"session:a\",\"label\":\"x\"}]}"))
+        expectNil(rexSessionId(labeled: "shepherd-relay", in: "junk"))
+    }
+
+    test("parseRexWhoami: host id + principal (measured 2026-12-21)") {
+        let remote = """
+        {"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:84","login_name":"me@example.com","node":"pc0037"},
+         "host_id":"42ece15c","rex_version":"1.0.1"}
+        """
+        let w = parseRexWhoami(remote)
+        expectEq(w?.hostId, "42ece15c")
+        expectEq(w?.principal["node"] as? String, "pc0037")
+        expectNil(parseRexWhoami("junk"))
+    }
+
+    test("rexLocalAppClient: over Tailscale, this Mac's app is the one whoami names — not the host's own app") {
+        // `rex -S studio client ls --json`, reduced from a real capture: the studio's own Rex.app is a
+        // unix peer with the SAME uid (501) as ours — the stage-1 uid match would pick it.
+        let clients = """
+        {"clients":[
+          {"client_id":"client:studio-app","info":{"kind":"app","label":"ma2no"},"principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:studio-bare","principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:other-mac","info":{"kind":"app","label":"MINI"},"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:84","node":"mini"}},
+          {"client_id":"client:our-app","info":{"kind":"app","label":"PC0037"},"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:84","node":"pc0037","remote_addr":"100.1.1.1:6"}},
+          {"client_id":"client:our-cli","info":{"kind":"cli"},"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:84","node":"pc0037"}}
+        ]}
+        """
+        let whoami = """
+        {"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:84","node":"pc0037","remote_addr":"100.1.1.1:9"},"host_id":"h"}
+        """
+        expectEq(rexLocalAppClient(clients, uid: 501, whoami: whoami), "client:our-app")
+        let stranger = """
+        {"principal":{"kind":"tailscale","transport":"tailscale","user_id":"userid:99","node":"pc0037"}}
+        """
+        expectNil(rexLocalAppClient(clients, uid: 501, whoami: stranger), "same node, different tailnet user → not us")
+        // The local case through whoami still matches the unix peer of our uid.
+        let localWhoami = "{\"principal\":{\"kind\":\"peer\",\"transport\":\"unix\",\"uid\":501,\"pid\":3}}"
+        expectEq(rexLocalAppClient(clients, uid: 501, whoami: localWhoami), "client:studio-app")
+    }
+
+    test("relay: forward args use -S <host label>, the relay session, and the literal remote ~ path") {
+        let args = relayForwardArgs(host: "ma2no-mac-studio", session: "session:r", localSocket: "/tmp/x/studio.sock")
+        expectEq(args, ["--autostart=false", "-S", "ma2no-mac-studio", "forward", "new", "-s", "session:r",
+                        "-L", "/tmp/x/studio.sock:~/Library/Application Support/Shepherd/board.sock"])
+        expect(!args.contains { $0.contains("REX_SERVER") }, "never REX_SERVER — an unreachable one falls back to local")
+    }
+
+    test("relaySocketPath: a safe file name per host, short enough for sun_path") {
+        let dir = "/Users/me/Library/Application Support/Shepherd/remote"
+        expectEq(relaySocketPath(dir: dir, host: "ma2no-mac-studio"), dir + "/ma2no-mac-studio.sock")
+        let odd = relaySocketPath(dir: dir, host: "my host/../x:y")
+        expect(!odd.dropFirst(dir.count + 1).contains("/") && !odd.contains(":"), "no slash or colon from the label: \(odd)")
+        let long = relaySocketPath(dir: dir, host: String(repeating: "verylonghostlabel", count: 8))
+        expect(long.utf8.count <= 103, "fits sun_path (\(long.utf8.count))")
+        expect(long != relaySocketPath(dir: dir, host: String(repeating: "verylonghostlabel", count: 9)),
+               "long labels still get distinct paths")
+    }
+
+    test("relayHostPlan: start new hosts, stop vanished ones") {
+        let plan = relayHostPlan(wanted: ["a", "b", "c"], running: ["b", "d"])
+        expectEq(plan.start, ["a", "c"])
+        expectEq(plan.stop, ["d"])
+        let none = relayHostPlan(wanted: [], running: ["x"])
+        expectEq(none.start, [])
+        expectEq(none.stop, ["x"])
+    }
+
+    test("relayAfterExit: exponential backoff, reset after a long healthy run") {
+        let first = relayAfterExit(previousFailures: 0, ranFor: 2)
+        expectEq(first.failures, 1); expectEq(first.delay, 5)
+        let third = relayAfterExit(previousFailures: 2, ranFor: 2)
+        expectEq(third.failures, 3); expectEq(third.delay, 20)
+        expectEq(relayAfterExit(previousFailures: 20, ranFor: 2).delay, 300, "capped at 5 min")
+        let healthy = relayAfterExit(previousFailures: 6, ranFor: 600)
+        expectEq(healthy.failures, 1, "a forward that ran a while counts as a fresh failure")
+        expectEq(healthy.delay, 5)
+    }
+
+    test("orphanForwardPids: an earlier Shepherd's forward for the same local socket") {
+        let sock = "/Users/me/Library/Application Support/Shepherd/remote/studio.sock"
+        let ps = """
+          101 /Applications/Rex Server.app/Contents/MacOS/rex --autostart=false -S studio forward new -s session:r -L \(sock):~/Library/Application Support/Shepherd/board.sock
+          102 /Applications/Rex Server.app/Contents/MacOS/rex --autostart=false -S mini forward new -s session:r -L /Users/me/Library/Application Support/Shepherd/remote/mini.sock:~/x
+          103 vim \(sock)
+          104 /usr/bin/rex forward new -L \(sock)x:~/y
+        """
+        expectEq(orphanForwardPids(ps, localSocket: sock), [101])
+    }
+
+    test("BoardServer: list / subscribe / bad proto over a real unix socket") {
+        let path = (testTmpDir as NSString).appendingPathComponent("b.sock")
+        let server = BoardServer(path: path, hostName: "test-mac")
+        expect(server.start(), "server binds")
+        var mode: mode_t = 0
+        var st = stat()
+        if stat(path, &st) == 0 { mode = st.st_mode & 0o777 }
+        expectEq(mode, 0o600, "owner-only socket")
+        server.publish(rows: [makeRow(sessionId: "s1", status: "working")], questions: [:])
+
+        if let fd = connectUnix(path) {
+            send(fd, "{\"proto\":1,\"op\":\"list\"}")
+            let line = readLine(fd) ?? ""
+            if case .snapshot(let host, _, let rows)? = parseBoardLine(line, via: "h") {
+                expectEq(host, "test-mac")
+                expectEq(rows.map { $0.sessionId }, ["s1"])
+            } else { expect(false, "list → snapshot, got \(line)") }
+            expectNil(readLine(fd), "list closes after one snapshot")
+            close(fd)
+        } else { expect(false, "connect") }
+
+        if let fd = connectUnix(path) {
+            send(fd, "{\"proto\":9,\"op\":\"list\"}")
+            if case .error(let code)? = parseBoardLine(readLine(fd) ?? "", via: "h") { expectEq(code, "EPROTO") }
+            else { expect(false, "EPROTO expected") }
+            close(fd)
+        }
+
+        if let fd = connectUnix(path) {
+            send(fd, "{\"proto\":1,\"op\":\"subscribe\"}")
+            if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
+                expectEq(rows.map { $0.status }, ["working"], "subscribe starts with the snapshot")
+            } else { expect(false, "initial snapshot") }
+            server.publish(rows: [makeRow(sessionId: "s1", status: "blocked")], questions: [:])
+            if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
+                expectEq(rows.map { $0.status }, ["blocked"], "a change pushes a fresh snapshot line")
+            } else { expect(false, "pushed snapshot") }
+            close(fd)
+        } else { expect(false, "connect subscribe") }
+        server.stop()
+        expect(!FileManager.default.fileExists(atPath: path), "stop removes the socket file")
+    }
+
+    test("BoardClient: subscribes, stores tagged rows, notices the drop") {
+        let path = (testTmpDir as NSString).appendingPathComponent("c.sock")
+        let server = BoardServer(path: path, hostName: "remote-mac")
+        expect(server.start(), "server binds")
+        server.publish(rows: [makeRow(sessionId: "s9", status: "idle")], questions: [:])
+        let store = RemoteBoardStore()
+        let client = BoardClient(host: "studio", socketPath: path, store: store)
+        client.connect()
+        expect(waitUntil(3) { store.state(for: "studio")?.rows.first?.sessionId == "s9" }, "snapshot stored")
+        expectEq(store.state(for: "studio")?.rows.first?.remoteHost, "studio")
+        expect(store.state(for: "studio")?.connected == true, "connected")
+        server.publish(rows: [makeRow(sessionId: "s9", status: "working")], questions: [:])
+        expect(waitUntil(3) { store.state(for: "studio")?.rows.first?.status == "working" }, "push applied")
+        server.stop()
+        expect(waitUntil(3) { store.state(for: "studio")?.connected == false }, "a drop is noticed")
+        expectEq(store.state(for: "studio")?.rows.count, 1, "rows stay (dimmed by staleness), not wiped")
+    }
+}

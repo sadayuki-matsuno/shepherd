@@ -255,6 +255,9 @@ struct AgentRow {
     var contextWindowTokens: Int? = nil  // the denominator contextPct was actually divided by —
                                          // kept so the hover never re-derives a different window
     var rexPane: RexPane? = nil        // .rex only: the Rex pane to focus / send to
+    var remoteHost: String? = nil      // a row from another Mac's board (Rex stage 2): that host's
+                                       // Rex label. Display + click + reply only — no pid, cwd or
+                                       // transcript of it exists here (BoardProtocol.swift)
 
     // What this session runs on, as chip text ("zellij" / "VS Code" / "Ghostty" / "claude -p" …).
     var runtime: String? {
@@ -493,10 +496,15 @@ struct EnvFacts: Equatable {
 // `windowId` is the tab holding it, from the per-refresh `rex block ls`. The session id is NOT
 // kept: `block ls` doesn't report it and a tab can move between sessions, so the jump asks
 // `rex session inspect <block>` at click time instead.
+//
+// `host` (stage 2, #39) is set on a row that came from another Mac's board: the Rex host label to
+// pass as `-S <host>` (never REX_SERVER — an unreachable one silently falls back to the local
+// server). nil = a pane on one of this Mac's own servers, addressed through `server`.
 struct RexPane: Equatable {
     let server: String?
     let blockId: String
     let windowId: String?
+    var host: String? = nil
 }
 
 // A CLAUDE_CONFIG_DIR value as Shepherd uses it: standardized, and nil when it is empty or is just
@@ -791,6 +799,9 @@ func closeMethod(for row: AgentRow) -> CloseMethod {
     // A subagent card has nothing external to stop: no pid, no daemon record, and its synthetic
     // session id is not a UUID `claude stop` would recognize.
     guard !row.sessionId.isEmpty, !row.isSubagent else { return .unavailable }
+    // Another Mac's session: its pid and daemon are on that Mac — `claude stop` / SIGTERM here would
+    // hit nothing (or, worse, a same-numbered local pid).
+    if row.remoteHost != nil { return .unavailable }
     // A background worker under another CLAUDE_CONFIG_DIR belongs to THAT dir's cc-daemon, and every
     // route we have — the roster file, the control socket, `claude stop` — is wired to the default
     // one. It would answer ENOJOB, which stopBackgroundWorker reads as the desired end state and
@@ -806,7 +817,7 @@ func closeMethod(for row: AgentRow) -> CloseMethod {
 // session's worktree, which is why it's a separate, confirmed menu item rather than part of close.
 // (Measured: rm keeps the conversation transcript, and is not idempotent — a second rm exits 1.)
 func removableRecord(_ row: AgentRow) -> String? {
-    guard row.isBackground, row.pid == nil, !row.sessionId.isEmpty else { return nil }
+    guard row.isBackground, row.pid == nil, !row.sessionId.isEmpty, row.remoteHost == nil else { return nil }
     return shortSessionId(row.sessionId)
 }
 

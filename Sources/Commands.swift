@@ -11,20 +11,7 @@ func runCommand(_ args: [String], cwd: String? = nil, ignoreExit: Bool = false, 
     // one explicitly, and an inherited-but-deleted cwd kills children at startup (Bun/git read
     // their cwd first thing). Belt to main.swift's launch-time chdir("/") braces.
     p.currentDirectoryURL = URL(fileURLWithPath: cwd ?? "/")
-    // Strip HERDR_* from the child env: when Shepherd is launched from inside a herdr pane those
-    // vars propagate into every process we spawn, and a nested herdr self-terminates. Harmless to
-    // keep now that Shepherd never runs herdr itself. (Verified: herdr CLI
-    // subcommands still work with all HERDR_* removed — they fall back to the default socket.)
-    // Likewise REX_BLOCK / REX_SESSION / REX_CLIENT: rex scopes an unqualified command to the
-    // caller's own pane/session/client, so a Shepherd launched from a Rex pane would see only that
-    // pane's session (e.g. `rex block ls`). REX_SERVER stays — rexCommand overrides it per pane.
-    var env = ProcessInfo.processInfo.environment.filter {
-        !$0.key.hasPrefix("HERDR_") && !["REX_BLOCK", "REX_SESSION", "REX_CLIENT"].contains($0.key)
-    }
-    env["GH_PROMPT_DISABLED"] = "1"
-    env["GH_NO_UPDATE_NOTIFIER"] = "1"
-    for (k, v) in extraEnv { env[k] = v }   // e.g. ZELLIJ_SESSION_NAME to target a specific session
-    p.environment = env
+    p.environment = childProcessEnvironment(extraEnv)
     let out = Pipe()
     p.standardOutput = out
     p.standardError = Pipe()
@@ -53,6 +40,24 @@ func runCommand(_ args: [String], cwd: String? = nil, ignoreExit: Bool = false, 
     // so callers that want that output pass ignoreExit.
     guard ignoreExit || p.terminationStatus == 0 else { return nil }
     return String(data: data, encoding: .utf8)
+}
+
+// The env every child process gets (runCommand, and the long-lived `rex forward` the relay keeps).
+// Strip HERDR_* from the child env: when Shepherd is launched from inside a herdr pane those
+// vars propagate into every process we spawn, and a nested herdr self-terminates. Harmless to
+// keep now that Shepherd never runs herdr itself. (Verified: herdr CLI
+// subcommands still work with all HERDR_* removed — they fall back to the default socket.)
+// Likewise REX_BLOCK / REX_SESSION / REX_CLIENT: rex scopes an unqualified command to the
+// caller's own pane/session/client, so a Shepherd launched from a Rex pane would see only that
+// pane's session (e.g. `rex block ls`). REX_SERVER stays — rexCommand overrides it per pane.
+func childProcessEnvironment(_ extraEnv: [String: String] = [:]) -> [String: String] {
+    var env = ProcessInfo.processInfo.environment.filter {
+        !$0.key.hasPrefix("HERDR_") && !["REX_BLOCK", "REX_SESSION", "REX_CLIENT"].contains($0.key)
+    }
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    for (k, v) in extraEnv { env[k] = v }   // e.g. ZELLIJ_SESSION_NAME to target a specific session
+    return env
 }
 
 func runJSON(_ args: [String], timeout: TimeInterval = 10) -> [String: Any]? {
@@ -178,9 +183,15 @@ func processTable() -> [Int32: (ppid: Int32, comm: String)] {
 // server — passed explicitly so a Shepherd launched from some other Rex pane (whose REX_SERVER we'd
 // inherit) can't redirect it. --autostart=false: rex otherwise starts a server on its personal
 // socket when none is running, and a board refresh must never spawn one.
+//
+// `host` (stage 2) addresses another Mac's server by its Rex host label: `-S <host>`, never
+// REX_SERVER — the rex skill's pitfall is that an unreachable REX_SERVER silently falls back to the
+// local server, which would focus / type into a pane on THIS Mac. `-S` wins over an inherited
+// REX_SERVER, so nothing needs unsetting.
 @discardableResult
-func rexCommand(_ args: [String], server: String?, timeout: TimeInterval = 10) -> String? {
+func rexCommand(_ args: [String], server: String?, host: String? = nil, timeout: TimeInterval = 10) -> String? {
     guard let rex = rexBin else { return nil }
+    if let host { return runCommand([rex, "--autostart=false", "-S", host] + args, timeout: timeout) }
     return runCommand([rex, "--autostart=false"] + args,
                       extraEnv: server.map { ["REX_SERVER": $0] } ?? [:], timeout: timeout)
 }
@@ -231,17 +242,36 @@ func parseRexBlocks(_ out: String) -> [String: String?]? {
 }
 
 // The Rex.app client running on THIS Mac in `rex client ls --json`: an app (not the CLI, not a
-// bare connection) over the local unix socket as our own uid — a remote app (tailscale) shares the
-// session but isn't the screen in front of the user.
-func rexLocalAppClient(_ out: String, uid: Int) -> String? {
+// bare connection) that is us. `whoami` (`rex whoami --json` against the same server) says how that
+// server sees this Mac: on a local server a unix peer of our uid, on another Mac's server a
+// Tailscale principal (node + tailnet user — measured 2026-12-21). The app must match it. Without
+// whoami, fall back to the stage-1 rule (unix peer, our uid) — only valid for a LOCAL server: on a
+// remote one the host's own Rex.app is a unix peer with, as often as not, the same uid (501).
+func rexLocalAppClient(_ out: String, uid: Int, whoami: String? = nil) -> String? {
     guard let d = out.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           let clients = obj["clients"] as? [[String: Any]] else { return nil }
+    let me = whoami.flatMap(parseRexWhoami)?.principal
+        ?? ["kind": "peer", "transport": "unix", "uid": uid]
+    // Identity fields only: pid / remote_addr differ per connection (the CLI asking vs the app).
+    let keys = me["transport"] as? String == "unix" ? ["kind", "transport", "uid"]
+        : ["kind", "transport", "node", "user_id"]
     return clients.first { c in
-        let info = c["info"] as? [String: Any], principal = c["principal"] as? [String: Any]
-        return info?["kind"] as? String == "app" && principal?["kind"] as? String == "peer"
-            && principal?["transport"] as? String == "unix" && principal?["uid"] as? Int == uid
+        let info = c["info"] as? [String: Any], principal = c["principal"] as? [String: Any] ?? [:]
+        return info?["kind"] as? String == "app" && keys.allSatisfy { k in
+            guard let mine = me[k] else { return false }
+            return (principal[k] as? NSObject)?.isEqual(mine) == true
+        }
     }?["client_id"] as? String
+}
+
+// `rex whoami --json` → the server's host id (to tell a host label that is really this Mac) and
+// the principal it sees us as. nil = unparseable.
+func parseRexWhoami(_ out: String) -> (hostId: String?, principal: [String: Any])? {
+    guard let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let principal = obj["principal"] as? [String: Any] else { return nil }
+    return (obj["host_id"] as? String, principal)
 }
 
 // Focus a Rex pane and bring its tab up on this Mac's Rex.app. `rex focus` changes the server-side
@@ -251,18 +281,23 @@ func rexLocalAppClient(_ out: String, uid: Int) -> String? {
 // Returns whether the focus itself succeeded.
 @discardableResult
 func rexFocusPane(_ pane: RexPane) -> Bool {
-    let focused = rexCommand(["focus", pane.blockId], server: pane.server) != nil
+    let focused = rexCommand(["focus", pane.blockId], server: pane.server, host: pane.host) != nil
     // A pane's full block id also names the session that holds it (rex skill), so this one call
     // finds the session even after its tab moved.
-    if let out = rexCommand(["session", "inspect", pane.blockId, "--json"], server: pane.server),
+    if let out = rexCommand(["session", "inspect", pane.blockId, "--json"], server: pane.server, host: pane.host),
        let d = out.data(using: .utf8),
        let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-       let session = obj["session_id"] as? String,
-       let client = rexCommand(["client", "ls", "--json"], server: pane.server)
-           .flatMap({ rexLocalAppClient($0, uid: Int(getuid())) }) {
-        var action = ["-C", client, "do", "session.select", "session_id=\(session)"]
-        if let w = pane.windowId { action.append("window_id=\(w)") }
-        rexCommand(action, server: pane.server)
+       let session = obj["session_id"] as? String {
+        // On another Mac's server our app is a Tailscale client: only whoami says which one is us,
+        // and without it the uid fallback would pick that Mac's own app — so no whoami, no select.
+        let whoami = rexCommand(["whoami", "--json"], server: pane.server, host: pane.host)
+        if pane.host == nil || whoami != nil,
+           let client = rexCommand(["client", "ls", "--json"], server: pane.server, host: pane.host)
+               .flatMap({ rexLocalAppClient($0, uid: Int(getuid()), whoami: whoami) }) {
+            var action = ["-C", client, "do", "session.select", "session_id=\(session)"]
+            if let w = pane.windowId { action.append("window_id=\(w)") }
+            rexCommand(action, server: pane.server, host: pane.host)
+        }
     }
     return focused
 }
@@ -270,10 +305,12 @@ func rexFocusPane(_ pane: RexPane) -> Bool {
 // Type text (+ Enter) into a Rex pane. `--` keeps a reply starting with "-" from parsing as a flag.
 // Call off the main thread.
 func sendToRexPane(_ pane: RexPane, text: String, enter: Bool = true) -> Bool {
-    if !text.isEmpty, rexCommand(["send", "-b", pane.blockId, "--", text], server: pane.server) == nil {
+    if !text.isEmpty, rexCommand(["send", "-b", pane.blockId, "--", text], server: pane.server, host: pane.host) == nil {
         return false
     }
-    if enter, rexCommand(["send-key", "-b", pane.blockId, "enter"], server: pane.server) == nil { return false }
+    if enter, rexCommand(["send-key", "-b", pane.blockId, "enter"], server: pane.server, host: pane.host) == nil {
+        return false
+    }
     return true
 }
 
