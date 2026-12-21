@@ -4,7 +4,7 @@ import Foundation
 //
 // BoardServer serves this Mac's board on an owner-only Unix socket and, for the other Macs, on TCP
 // bound to this node's Tailscale addresses (TailscaleBoardEndpoint decides where, and authorizes each
-// peer). BoardClient subscribes to another Mac's board over TCP (its MagicDNS name, boardTCPPort)
+// peer). BoardClient subscribes to another Mac's board over TCP (the addresses / port of its board-endpoint.json)
 // and keeps what it hears in a RemoteBoardStore. The wire format is BoardProtocol.swift. Nothing here
 // runs on the main thread: the server owns one serial queue (all subscriber state + writes), each
 // client one reader thread.
@@ -341,7 +341,7 @@ final class RemoteBoardStore {
 // a drop and dim once stale.
 final class BoardClient {
     let host: String       // the Rex host label: the store key, and how its panes are addressed
-    let address: String    // the MagicDNS name (or IP) the board is reached at
+    let addresses: [String]   // where the board is reached, tried in order (the host's board-endpoint.json)
     let port: UInt16
     let store: RemoteBoardStore
     // Called on the reader thread when an attempt ends: true = it heard the board (a snapshot or
@@ -351,11 +351,15 @@ final class BoardClient {
     private var fd: Int32 = -1
     private var active = false
 
-    init(host: String, address: String, port: UInt16, store: RemoteBoardStore) {
+    init(host: String, addresses: [String], port: UInt16, store: RemoteBoardStore) {
         self.host = host
-        self.address = address
+        self.addresses = addresses
         self.port = port
         self.store = store
+    }
+
+    convenience init(host: String, address: String, port: UInt16, store: RemoteBoardStore) {
+        self.init(host: host, addresses: [address], port: port, store: store)
     }
 
     var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
@@ -380,9 +384,17 @@ final class BoardClient {
         lock.unlock()
     }
 
-    // A TCP connection to address:port, every resolved address tried in turn, each bounded to 5 s
-    // (a sleeping Mac's address times out instead of hanging the reader for a minute).
+    // A TCP connection to the first of `addresses` that answers on port — each address (and each
+    // of its resolutions) bounded to 5 s, so a sleeping Mac's address times out instead of hanging
+    // the reader for a minute.
     private func open() -> Int32? {
+        for address in addresses {
+            if let s = open(address) { return s }
+        }
+        return nil
+    }
+
+    private func open(_ address: String) -> Int32? {
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         var list: UnsafeMutablePointer<addrinfo>?

@@ -1,8 +1,9 @@
 import AppKit
 
 // Rex stage 2 (#39): this Mac's board goes out on board.sock and, to the other Macs, on TCP over
-// Tailscale (BoardServer + TailscaleBoardEndpoint); every other Mac in `rex hosts` comes in
-// directly over the tailnet (RemoteBoardWatcher → BoardClient → RemoteBoardStore). Remote rows get
+// Tailscale (BoardServer + TailscaleBoardEndpoint, which also writes board-endpoint.json); every
+// other Mac in `rex hosts` comes in directly over the tailnet, at the addresses its own
+// board-endpoint.json names (RemoteBoardWatcher → BoardClient → RemoteBoardStore). Remote rows get
 // one collapsible section per host, below the local sessions board — never mixed into the local
 // repo columns. They can be displayed, clicked (`rex -S <host> focus`) and replied to
 // (`rex -S <host> send`); everything that needs the session's own pid / cwd / terminal is off.
@@ -22,10 +23,13 @@ extension AppDelegate {
             FileHandle.standardError.write("board: couldn't serve \(server.path)\n".data(using: .utf8)!)
         }
         boardServer = server   // published to either way: the Tailscale listener needs no unix socket
-        tailscaleEndpoint = TailscaleBoardEndpoint(server: server)
+        let endpoint = TailscaleBoardEndpoint(server: server)
+        tailscaleEndpoint = endpoint
         // The rex-forward relay's local sockets (an earlier build of stage 2) are gone for good.
         try? FileManager.default.removeItem(atPath: (shepherdSupportDir as NSString).appendingPathComponent("remote"))
-        if rexBin != nil { remoteWatcher = RemoteBoardWatcher(store: .shared) }
+        if rexBin != nil {
+            remoteWatcher = RemoteBoardWatcher(store: .shared, selfUser: { [weak endpoint] in endpoint?.selfUserId })
+        }
         tickRemoteBoards()
     }
 
@@ -38,6 +42,7 @@ extension AppDelegate {
 
     func stopRemoteBoards() {
         remoteWatcher?.stopAll()
+        tailscaleEndpoint?.stop()   // board-endpoint.json must not outlive the listener
         boardServer?.stop()
     }
 

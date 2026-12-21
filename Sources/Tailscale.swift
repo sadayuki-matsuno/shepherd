@@ -72,37 +72,129 @@ func tailscalePeerAllowed(_ peer: (userId: Int64, tagged: Bool)?, selfUser: Int6
     return !peer.tagged && peer.userId == selfUser
 }
 
+// MARK: board-endpoint.json — where this Mac's board can be dialed
+//
+// The other Macs can't work out this Mac's Tailscale address on their own: the endpoint in
+// `rex hosts` is the Rex server's OWN tailnet node (a separate MagicDNS name and IP on the same
+// Mac), not the OS Tailscale node the board listens on (CLAUDE.md landmine, 2026-12-21). So the
+// serving side writes down what it actually bound, and the other Macs read the file with
+// `rex -S <label> cp` (RemoteBoardWatcher). Removed when the listener stops.
+
+struct BoardEndpoint: Equatable {
+    let port: UInt16
+    let addresses: [String]   // Tailscale IPs only, IPv4 first (the dial order)
+    let userId: Int64?        // the serving node's Tailscale user (Self.UserID); nil in a file without it
+}
+
+var boardEndpointPath: String { (shepherdSupportDir as NSString).appendingPathComponent("board-endpoint.json") }
+// The same file as the other Mac's `rex cp` names it: a server path relative to the remote home.
+let boardEndpointRemotePath = ":Library/Application Support/Shepherd/board-endpoint.json"
+
+func boardEndpointJSON(port: UInt16, addresses: [String], userId: Int64) -> Data {
+    let obj: [String: Any] = ["proto": boardProtocolVersion, "port": Int(port), "addresses": addresses, "user_id": userId]
+    return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data()
+}
+
+// nil (= "not listening on Tailscale") unless it is our proto, a real port, and at least one
+// Tailscale address. Anything else in `addresses` is dropped — the client never dials off the tailnet.
+func parseBoardEndpoint(_ data: Data) -> BoardEndpoint? {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          jsonInt64(obj["proto"]) == Int64(boardProtocolVersion),
+          let port = jsonInt64(obj["port"]), port > 0, port <= 65535 else { return nil }
+    let ips = (obj["addresses"] as? [Any] ?? []).compactMap { $0 as? String }.filter(isTailscaleIP)
+    guard !ips.isEmpty else { return nil }
+    let v4 = ips.filter { !$0.contains(":") }
+    return BoardEndpoint(port: UInt16(port), addresses: v4 + ips.filter { $0.contains(":") }, userId: jsonInt64(obj["user_id"]))
+}
+
+// Temp file (0600 from creation) in the same directory, then rename over the target: a reader
+// never sees a half-written file. false = couldn't write.
+func writeBoardEndpointFile(_ data: Data, to path: String) -> Bool {
+    let dir = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let tmp = (dir as NSString).appendingPathComponent(".board-endpoint.\(getpid()).\(UUID().uuidString).tmp")
+    guard FileManager.default.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+    if rename(tmp, path) != 0 {
+        unlink(tmp)
+        return false
+    }
+    return true
+}
+
+func removeBoardEndpointFile(at path: String) {
+    unlink(path)
+}
+
+// Client side: fetch the other Mac's file again? A found endpoint holds 10 min (fetchedAt is reset
+// to distantPast after a failed connect, forcing a refetch); a missing / invalid one is retried
+// once its backoff (notBefore) has passed.
+func boardEndpointFetchDue(fetchedAt: Date?, found: Bool, notBefore: Date, now: Date) -> Bool {
+    guard let fetchedAt else { return true }
+    if found { return now.timeIntervalSince(fetchedAt) >= 600 }
+    return now >= notBefore
+}
+
+// The file names another Tailscale user: the server would refuse us anyway (whois), this only
+// gives the clearer reason before dialing. Unknown on either side = no verdict.
+func boardEndpointUserMismatch(_ ep: BoardEndpoint, selfUser: Int64?) -> Bool {
+    guard let theirs = ep.userId, let selfUser else { return false }
+    return theirs != selfUser
+}
+
 // Keeps BoardServer's TCP listener in step with Tailscale: on every tick (launch + the 30 s
 // fallback timer, off the main thread) it reads `tailscale status`, (re)binds when the address
-// set changes or nothing is bound yet, and closes the listener when Tailscale stops. It is also
-// the server's authorizer for each accepted connection.
+// set changes or nothing is bound yet, and closes the listener when Tailscale stops. Whenever a
+// listener is up it keeps board-endpoint.json in step (rewritten if the addresses or our user
+// change, or the file went missing; removed when the listener stops). It is also the server's
+// authorizer for each accepted connection.
 final class TailscaleBoardEndpoint {
     let server: BoardServer
     private let queue = DispatchQueue(label: "shepherd.tailscale.endpoint")
     private var listening: [String] = []   // queue-only: the addresses a listener is bound for
+    private var published: Int64?          // queue-only: the user id board-endpoint.json was last written with
     private let lock = NSLock()
     private var selfUser: Int64?           // read by the authorizer on accept threads
 
     init(server: BoardServer) { self.server = server }
+
+    // Our own Tailscale user as of the last tick (nil = Tailscale not running / unknown).
+    var selfUserId: Int64? { lock.lock(); defer { lock.unlock() }; return selfUser }
 
     func tick() {
         queue.async { [self] in
             let me = tailscaleBin.flatMap { runCommand([$0, "status", "--json"], timeout: 5) }.flatMap(parseTailscaleStatus)
             lock.lock(); selfUser = me?.userId; lock.unlock()
             let want = me?.ips ?? []
-            guard want != listening else { return }
-            server.stopTCP()
-            listening = []
-            guard !want.isEmpty else { return }
-            if server.startTCP(addresses: want, port: boardTCPPort, authorize: { [weak self] ip, port in
-                self?.authorize(ip: ip, port: port) ?? false
-            }) != nil {
+            guard want != listening || (me.map { $0.userId != published } ?? false)
+                    || (!listening.isEmpty && !FileManager.default.fileExists(atPath: boardEndpointPath)) else { return }
+            if want != listening {
+                server.stopTCP()
+                listening = []
+                removeBoardEndpointFile(at: boardEndpointPath)
+                published = nil
+                guard !want.isEmpty else { return }
+                guard server.startTCP(addresses: want, port: boardTCPPort, authorize: { [weak self] ip, port in
+                    self?.authorize(ip: ip, port: port) ?? false
+                }) != nil else {
+                    FileHandle.standardError.write("board: couldn't listen on \(want.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
+                    return
+                }
                 listening = want
                 FileHandle.standardError.write("board: serving on \(want.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
+            }
+            // Tell the other Macs where to dial (they can't derive it — see board-endpoint.json above).
+            guard let me else { return }
+            if writeBoardEndpointFile(boardEndpointJSON(port: boardTCPPort, addresses: listening, userId: me.userId), to: boardEndpointPath) {
+                published = me.userId
             } else {
-                FileHandle.standardError.write("board: couldn't listen on \(want.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
+                FileHandle.standardError.write("board: couldn't write \(boardEndpointPath)\n".data(using: .utf8)!)
             }
         }
+    }
+
+    // App quit: the listener dies with the process, so its address file must not outlive it.
+    func stop() {
+        removeBoardEndpointFile(at: boardEndpointPath)
     }
 
     // Called on a background thread for every accepted TCP connection, before anything is read.
@@ -116,3 +208,4 @@ final class TailscaleBoardEndpoint {
         return ok
     }
 }
+

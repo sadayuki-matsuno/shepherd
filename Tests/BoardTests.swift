@@ -321,7 +321,7 @@ func runBoardTests() {
         expect(boards.flatMap { $0.rows }.contains { $0.status == "blocked" }, "shows the blocked state")
     }
 
-    test("parseRexHosts: rex hosts --json → label + the endpoint's host name (measured 2026-12-21)") {
+    test("parseRexHosts: rex hosts --json → the labelled hosts to watch (measured 2026-12-21)") {
         let json = """
         {"home":{"label":"","endpoint":"unix:///x","this_machine":true,"reached":true},
          "hosts":[{"host":{"endpoints":["https://ma2no-mac.barbel-betta.ts.net"],"id":"host:1","label":"ma2no-mac-studio"},"from":"home","held":false},
@@ -330,12 +330,89 @@ func runBoardTests() {
                   {"host":{"id":"host:4","label":"air","endpoints":["unix:///x","https://air.tail.ts.net:8443/rex"]}}],
          "warnings":[]}
         """
-        let hosts = parseRexHosts(json)
-        expectEq(hosts?.map { $0.label }, ["ma2no-mac-studio", "mini", "air"])
-        expectEq(hosts?.map { $0.address ?? "-" }, ["ma2no-mac.barbel-betta.ts.net", "-", "air.tail.ts.net"],
-                 "the MagicDNS name from the first http(s) endpoint; none for a unix-only host")
+        // Only the labels: the endpoint is the Rex server's own tailnet node, not the Mac's OS
+        // Tailscale node, so no board address is taken from it (landmine 2026-12-21).
+        expectEq(parseRexHosts(json), ["ma2no-mac-studio", "mini", "air"])
         expectEq(parseRexHosts("{\"hosts\":[]}")?.count, 0)
         expectNil(parseRexHosts("nope"))
+    }
+
+    test("board-endpoint.json: encode → parse round-trip; IPv4 dialed first; fail closed") {
+        let data = boardEndpointJSON(port: 47619, addresses: ["fd7a:115c:a1e0::9b01:89db", "100.107.137.76"], userId: 8421)
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        expectEq(obj?["proto"] as? Int, 1)
+        expectEq(obj?["port"] as? Int, 47619)
+        expectEq(obj?["user_id"] as? Int, 8421)
+        expectEq(obj?["addresses"] as? [String], ["fd7a:115c:a1e0::9b01:89db", "100.107.137.76"], "written as bound")
+        let ep = parseBoardEndpoint(data)
+        expectEq(ep?.port, 47619)
+        expectEq(ep?.userId, 8421)
+        expectEq(ep?.addresses ?? [], ["100.107.137.76", "fd7a:115c:a1e0::9b01:89db"], "IPv4 first, then the others")
+        func parse(_ s: String) -> BoardEndpoint? { parseBoardEndpoint(s.data(using: .utf8)!) }
+        expectNil(parse("{\"proto\":2,\"port\":47619,\"addresses\":[\"100.64.0.1\"]}"), "another proto")
+        expectNil(parse("{\"proto\":1,\"port\":0,\"addresses\":[\"100.64.0.1\"]}"), "port 0")
+        expectNil(parse("{\"proto\":1,\"port\":70000,\"addresses\":[\"100.64.0.1\"]}"), "port out of range")
+        expectNil(parse("{\"proto\":1,\"port\":47619,\"addresses\":[]}"), "empty = not listening")
+        expectNil(parse("{\"proto\":1,\"port\":47619,\"addresses\":[\"192.168.1.5\",\"evil.example.com\"]}"),
+                  "only Tailscale addresses are ever dialed")
+        expectEq(parse("{\"proto\":1,\"port\":47619,\"addresses\":[\"192.168.1.5\",\"100.64.0.1\"]}")?.addresses ?? [],
+                 ["100.64.0.1"], "a non-Tailscale address is dropped")
+        expectNil(parse("{\"proto\":1,\"port\":47619,\"addresses\":[\"100.64.0.1\"]}")?.userId, "user_id is optional")
+        expectNil(parse("junk"))
+        expectNil(parse(""), "an empty file")
+    }
+
+    test("writeBoardEndpointFile: atomic, mode 0600; removeBoardEndpointFile deletes it") {
+        let dir = (testTmpDir as NSString).appendingPathComponent("ep-\(getpid())")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let path = (dir as NSString).appendingPathComponent("board-endpoint.json")
+        expect(writeBoardEndpointFile(boardEndpointJSON(port: 1, addresses: ["100.64.0.1"], userId: 1), to: path), "first write")
+        expect(writeBoardEndpointFile(boardEndpointJSON(port: 47619, addresses: ["100.64.0.2"], userId: 2), to: path), "replace")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        expectEq((attrs?[.posixPermissions] as? NSNumber)?.intValue, 0o600, "only this user can read it")
+        expectEq(FileManager.default.contents(atPath: path).flatMap(parseBoardEndpoint)?.addresses ?? [], ["100.64.0.2"])
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        expectEq(leftovers, ["board-endpoint.json"], "no temp file left behind")
+        removeBoardEndpointFile(at: path)
+        expect(!FileManager.default.fileExists(atPath: path), "removed when the listener stops")
+        removeBoardEndpointFile(at: path)   // already gone: no crash
+    }
+
+    test("boardEndpointFetchDue: a found endpoint holds 10 min; a missing one waits out its backoff") {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        expect(boardEndpointFetchDue(fetchedAt: nil, found: false, notBefore: .distantPast, now: at), "never fetched")
+        expect(!boardEndpointFetchDue(fetchedAt: at, found: true, notBefore: .distantPast, now: at.addingTimeInterval(599)), "cached")
+        expect(boardEndpointFetchDue(fetchedAt: at, found: true, notBefore: .distantPast, now: at.addingTimeInterval(601)), "expired")
+        expect(!boardEndpointFetchDue(fetchedAt: at, found: false, notBefore: at.addingTimeInterval(10), now: at.addingTimeInterval(5)),
+               "missing: backing off")
+        expect(boardEndpointFetchDue(fetchedAt: at, found: false, notBefore: at.addingTimeInterval(10), now: at.addingTimeInterval(11)),
+               "missing: retried after the backoff")
+        expect(boardEndpointFetchDue(fetchedAt: .distantPast, found: true, notBefore: .distantPast, now: at),
+               "invalidated after a failed connect → refetched")
+    }
+
+    test("boardEndpointUserMismatch: only when both users are known and differ") {
+        let ep = BoardEndpoint(port: 47619, addresses: ["100.64.0.1"], userId: 9999)
+        expect(boardEndpointUserMismatch(ep, selfUser: 8421), "another Tailscale user")
+        expect(!boardEndpointUserMismatch(ep, selfUser: 9999), "same user")
+        expect(!boardEndpointUserMismatch(ep, selfUser: nil), "our own user unknown: let the server decide")
+        expect(!boardEndpointUserMismatch(BoardEndpoint(port: 47619, addresses: ["100.64.0.1"], userId: nil), selfUser: 8421),
+               "a file without user_id")
+    }
+
+    test("BoardClient: dials each address in turn until one answers") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("m.sock"), hostName: "remote-mac")
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+            expect(false, "server binds"); return
+        }
+        server.publish(rows: [makeRow(sessionId: "m1", status: "idle")])
+        let store = RemoteBoardStore()
+        let client = BoardClient(host: "multi", addresses: ["::1", "127.0.0.1"], port: port, store: store)
+        expectEq(client.addresses, ["::1", "127.0.0.1"])
+        client.connect()
+        expect(waitUntil(6) { store.state(for: "multi")?.rows.first?.sessionId == "m1" }, "the second address got through")
+        client.disconnect()
+        server.stop()
     }
 
     test("parseTailscaleStatus: running, self user, only Tailscale addresses; fail closed otherwise") {

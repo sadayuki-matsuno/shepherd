@@ -4,13 +4,15 @@ import Foundation
 //
 // Brings every other Mac's board to this one. The Macs to watch are the hosts in `rex hosts`
 // (all of them, automatically); each is reached DIRECTLY over the tailnet — a BoardClient
-// subscribes to <the MagicDNS name of the host's Rex endpoint>:boardTCPPort, where that Mac's
-// Shepherd serves its board (TailscaleBoardEndpoint, which admits only the same tailnet user).
-// Rex is still how a host is named and recognized (`rex -S <label> whoami` tells a label that
-// is really this Mac), and how its panes are focused / typed into (`rex -S <label> focus|send`).
-// A dropped or refused connection is retried with backoff. Every remote rex call uses
-// `-S <host label>` — never REX_SERVER, which falls back to the local server when unreachable
-// (rex skill pitfall).
+// subscribes to the addresses and port that Mac's Shepherd wrote to its board-endpoint.json
+// (TailscaleBoardEndpoint, which admits only the same tailnet user). That file is fetched with
+// `rex -S <label> cp` — the endpoint URL in `rex hosts` is NOT usable as the board's address: it
+// is the Rex server's own tailnet node, a separate MagicDNS name / IP on the same Mac that doesn't
+// carry Shepherd's port (CLAUDE.md landmine, 2026-12-21). Rex is still how a host is named and
+// recognized (`rex -S <label> whoami` tells a label that is really this Mac), and how its panes are
+// focused / typed into (`rex -S <label> focus|send`). A dropped or refused connection is retried
+// with backoff. Every remote rex call uses `-S <host label>` — never REX_SERVER, which falls back
+// to the local server when unreachable (rex skill pitfall).
 
 var shepherdSupportDir: String {
     let base = NSSearchPathForDirectoriesInDomains(.applicationSupportDirectory, .userDomainMask, true).first
@@ -18,21 +20,28 @@ var shepherdSupportDir: String {
     return (base as NSString).appendingPathComponent("Shepherd")
 }
 
-// `rex hosts --json` → each labelled host and the host name of its first http(s) endpoint — the
-// Tailscale MagicDNS name of that Mac (measured 2026-12-21: {"home":…,"hosts":[{"host":{"label",
-// "endpoints":["https://<name>.<tailnet>.ts.net"],…},"from":…}]}). Unlabelled hosts are skipped —
-// the label is how every later call addresses one. address nil = no network endpoint (not
-// reachable over the tailnet).
-func parseRexHosts(_ out: String) -> [(label: String, address: String?)]? {
+// `rex hosts --json` → the label of each labelled host: the Macs to watch (measured 2026-12-21:
+// {"home":…,"hosts":[{"host":{"label","endpoints":[…],…},"from":…}]}). Unlabelled hosts are
+// skipped — the label is how every later call addresses one. The endpoints are deliberately not
+// read: they are the Rex server's own tailnet node, not where the board listens (see above).
+func parseRexHosts(_ out: String) -> [String]? {
     guard let d = out.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           let hosts = obj["hosts"] as? [[String: Any]] else { return nil }
     return hosts.compactMap { h in
         guard let host = h["host"] as? [String: Any], let label = host["label"] as? String, !label.isEmpty else { return nil }
-        let address = (host["endpoints"] as? [String] ?? []).lazy.compactMap { URL(string: $0) }
-            .first { ["http", "https"].contains($0.scheme ?? "") && $0.host != nil }?.host
-        return (label, address)
+        return label
     }
+}
+
+// The other Mac's board-endpoint.json, copied over Rex (`rex cp` makes no block or session the user
+// sees) into a unique temp file that is removed right after. nil = missing, unreadable or invalid —
+// that Mac's Shepherd isn't listening on Tailscale (or rex couldn't reach it).
+func fetchBoardEndpoint(host: String) -> BoardEndpoint? {
+    let tmp = (NSTemporaryDirectory() as NSString).appendingPathComponent("shepherd-board-endpoint-\(UUID().uuidString).json")
+    defer { unlink(tmp) }
+    _ = rexCommand(["cp", boardEndpointRemotePath, tmp], server: nil, host: host, timeout: 8)
+    return FileManager.default.contents(atPath: tmp).flatMap(parseBoardEndpoint)
 }
 
 // After a connection attempt ends: how many failures in a row, and how long to wait before the
@@ -105,7 +114,17 @@ final class RemoteBoardWatcher {
         var notBefore = Date.distantPast
     }
     private var watches: [String: Watch] = [:]
-    private var hosts: (list: [(label: String, address: String?)], at: Date)?
+    private var hosts: (list: [String], at: Date)?
+    // host label → its fetched board-endpoint.json (boardEndpointFetchDue): endpoint nil = missing /
+    // invalid, retried with backoff (failures, notBefore).
+    private struct EndpointFetch {
+        var endpoint: BoardEndpoint?
+        var at: Date
+        var failures = 0
+        var notBefore = Date.distantPast
+    }
+    private var endpoints: [String: EndpointFetch] = [:]
+    private let selfUser: () -> Int64?   // our Tailscale Self.UserID, for the clearer "another user" note
     private var localHostId: String?
     private var localInstanceId: String?   // fallback self identity for a rex whoami without host_id
     private var loggedNoIdentity = false
@@ -115,8 +134,9 @@ final class RemoteBoardWatcher {
     private var selfCheck: [String: (isSelf: Bool?, at: Date)] = [:]
     private let control = RemoteWatchControl()
 
-    init(store: RemoteBoardStore) {
+    init(store: RemoteBoardStore, selfUser: @escaping () -> Int64? = { nil }) {
         self.store = store
+        self.selfUser = selfUser
     }
 
     // Called from the 30 s fallback timer, at launch and after a connection ends. All work on the
@@ -161,7 +181,7 @@ final class RemoteBoardWatcher {
         let list = hosts?.list ?? []
         // Whoami every host whose check is stale, concurrently: one unreachable host costs its 5 s
         // timeout once, not once per host in a row.
-        let due = !identityKnown ? [] : list.map { $0.label }.filter { l in
+        let due = !identityKnown ? [] : list.filter { l in
             selfCheck[l].map { !remoteCheckFresh(isSelf: $0.isSelf, at: $0.at, now: now) } ?? true
         }
         var answers = [(hostId: String?, instanceId: String?)?](repeating: nil, count: due.count)
@@ -178,9 +198,38 @@ final class RemoteBoardWatcher {
             }
             selfCheck[label] = (isSelf, now)
         }
-        var wanted: [String: String] = [:]   // label → address
+        // Fetch board-endpoint.json from every other Mac whose copy is due, concurrently (each `rex cp`
+        // can take its full timeout). Not while its client is connected or backing off after a
+        // failed connect (ended() invalidates the copy so the retry refetches it).
+        let fetchDue = list.filter { label in
+            let isSelf = selfCheck[label]?.isSelf
+            guard isSelf == false || (isSelf == nil && watches[label] != nil) else { return false }
+            if let w = watches[label], w.client.isActive || now < w.notBefore { return false }
+            let f = endpoints[label]
+            return boardEndpointFetchDue(fetchedAt: f?.at, found: f?.endpoint != nil,
+                                         notBefore: f?.notBefore ?? .distantPast, now: now)
+        }
+        var fetched = [BoardEndpoint?](repeating: nil, count: fetchDue.count)
+        let fetchedLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: fetchDue.count) { i in
+            let ep = fetchBoardEndpoint(host: fetchDue[i])
+            fetchedLock.lock(); fetched[i] = ep; fetchedLock.unlock()
+        }
+        for (i, label) in fetchDue.enumerated() {
+            let at = Date()
+            if let ep = fetched[i] {
+                endpoints[label] = EndpointFetch(endpoint: ep, at: at)
+            } else {
+                let next = remoteRetryAfter(previousFailures: endpoints[label]?.failures ?? 0, ranFor: 0)
+                endpoints[label] = EndpointFetch(endpoint: nil, at: at, failures: next.failures,
+                                                 notBefore: at.addingTimeInterval(next.delay))
+                queue.asyncAfter(deadline: .now() + next.delay + 0.1) { [weak self] in self?.tick() }
+            }
+        }
+        endpoints = endpoints.filter { list.contains($0.key) }
+        var wanted: [String: BoardEndpoint] = [:]
         var keep = Set<String>()             // store entries to keep: wanted + labels shown with a reason
-        for (label, address) in list {
+        for label in list {
             let isSelf = selfCheck[label]?.isSelf
             if isSelf == true { continue }
             // Unreachable over Rex: a running watch keeps going (its own retries cover it); a host
@@ -194,24 +243,33 @@ final class RemoteBoardWatcher {
                 keep.insert(label)
                 continue
             }
-            guard let address else {
-                store.update(label) { $0.note = L("Tailscale のアドレスがありません", "no Tailscale address in rex hosts") }
+            guard let endpoint = endpoints[label]?.endpoint else {
+                store.update(label) {
+                    $0.note = L("相手の Shepherd が Tailscale で待ち受けていません", "the other Mac's Shepherd isn't listening on Tailscale")
+                }
                 keep.insert(label)
                 continue
             }
-            wanted[label] = address
+            if boardEndpointUserMismatch(endpoint, selfUser: selfUser()) {
+                store.update(label) {
+                    $0.note = L("相手の Shepherd は別の Tailscale ユーザー", "the other Mac's Shepherd is another Tailscale user")
+                }
+                keep.insert(label)
+                continue
+            }
+            wanted[label] = endpoint
         }
         keep.formUnion(wanted.keys)
         // Stop a host that's gone from the list (or turned out to be this Mac), and one whose
-        // address changed (it is recreated below).
-        for (label, w) in watches where wanted[label] != w.client.address {
+        // endpoint changed (it is recreated below).
+        for (label, w) in watches where wanted[label].map({ $0.addresses != w.client.addresses || $0.port != w.client.port }) ?? true {
             w.client.disconnect()
             watches[label] = nil
         }
         store.retain(keep)
-        for (host, address) in wanted {
+        for (host, endpoint) in wanted {
             if watches[host] == nil {
-                let client = BoardClient(host: host, address: address, port: boardTCPPort, store: store)
+                let client = BoardClient(host: host, addresses: endpoint.addresses, port: endpoint.port, store: store)
                 client.onEnd = { [weak self, weak client] heard in
                     self?.queue.async { self?.ended(host, client: client, heard: heard) }
                 }
@@ -233,8 +291,8 @@ final class RemoteBoardWatcher {
     }
 
     // A connection ended (on the watcher queue). One that heard the board reconnects promptly with
-    // a clean slate; one that never did backs off (remoteRetryAfter) and says why on the host's bar,
-    // unless the remote's own refusal is already there.
+    // a clean slate; one that never did backs off (remoteRetryAfter), says why on the host's bar
+    // (unless the remote's own refusal is already there), and refetches the endpoint file.
     private func ended(_ host: String, client: BoardClient?, heard: Bool) {
         guard !control.isShuttingDown, var w = watches[host], w.client === client else { return }
         var delay: TimeInterval = 1
@@ -246,6 +304,9 @@ final class RemoteBoardWatcher {
             w.failures = next.failures
             w.notBefore = Date().addingTimeInterval(next.delay)
             delay = next.delay
+            // The address may have moved (the other Mac's Tailscale IPs changed, or its Shepherd
+            // restarted): fetch its board-endpoint.json again before the retry.
+            if endpoints[host]?.endpoint != nil { endpoints[host]?.at = .distantPast }
             store.updateIfPresent(host) {
                 if $0.note?.hasPrefix(L("相手の Shepherd", "the remote Shepherd")) != true {
                     $0.note = L("Tailscale で接続できません — 再試行します", "can't connect over Tailscale — retrying")
