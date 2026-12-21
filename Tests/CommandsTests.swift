@@ -348,6 +348,16 @@ func runCommandsTests() {
         expectEq(merged.cache["s2"]?.count, 0)
     }
 
+    test("mergeRexSessionBlocks: a fresh listing beats a cached fallback for the same block, in any session order") {
+        // The pane's tab moved sA -> sB; sA's listing failed (cache still says window:old).
+        let cached: [String: [String: String?]] = ["sA": ["block:m": "window:old"]]
+        let listed: [String: [String: String?]] = ["sB": ["block:m": "window:new"]]
+        for order in [["sA", "sB"], ["sB", "sA"]] {
+            let merged = mergeRexSessionBlocks(cached: cached, sessions: order, listed: listed)
+            expectEq(merged.live["block:m"], "window:new", "fresh wins, order \(order)")
+        }
+    }
+
     test("rexLocalAppClient: the app client on this Mac, not a remote one or a CLI") {
         let json = """
         {"clients":[

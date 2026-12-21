@@ -101,6 +101,11 @@ func fetchAgents() -> [AgentRow] {
     let rexBlocks: [String: String?] = {
         var live: [String: String?] = [:]
         let servers = Set(envs.values.compactMap { $0["REX_BLOCK"] != nil ? ($0["REX_SERVER"] ?? "") : nil })
+        // Servers no row references any more can't be re-validated; drop their cache so a long-dead
+        // block can't resurrect when the server shows up again.
+        rexBlocksCacheLock.lock()
+        rexBlocksCache = rexBlocksCache.filter { servers.contains($0.key) }
+        rexBlocksCacheLock.unlock()
         for server in servers {
             let serverArg = server.isEmpty ? nil : server
             guard let out = rexCommand(["ls", "--json"], server: serverArg, timeout: 5),

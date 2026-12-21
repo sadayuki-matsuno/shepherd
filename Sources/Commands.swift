@@ -188,16 +188,21 @@ func rexCommand(_ args: [String], server: String?, timeout: TimeInterval = 10) -
 // Stale-while-error merge for the per-session live-block listing. `listed` holds only the sessions
 // whose `rex block ls -s` succeeded (a missing key = that call failed); those replace the cache,
 // failed ones reuse their cached blocks (so a transient failure doesn't flip the session's rows
-// from .rex to .other), and sessions absent from `sessions` (the successful `rex ls`) are dropped.
+// from .rex to .other), and sessions absent from `sessions` (the successful `rex ls`) are dropped. Fresh entries win over
+// cached ones for the same block id.
 func mergeRexSessionBlocks(cached: [String: [String: String?]], sessions: [String],
                            listed: [String: [String: String?]])
     -> (live: [String: String?], cache: [String: [String: String?]]) {
     var cache: [String: [String: String?]] = [:]
     var live: [String: String?] = [:]
-    for session in sessions {
-        guard let blocks = listed[session] ?? cached[session] else { continue }
-        cache[session] = blocks
-        live.merge(blocks) { a, _ in a }
+    // Cached fallbacks first, fresh listings after with overwrite: a block that moved sessions
+    // (its old session's listing failed) must resolve to the fresh entry, not the stale one.
+    for fresh in [false, true] {
+        for session in sessions where (listed[session] != nil) == fresh {
+            guard let blocks = listed[session] ?? cached[session] else { continue }
+            cache[session] = blocks
+            live.merge(blocks) { _, new in new }
+        }
     }
     return (live, cache)
 }
