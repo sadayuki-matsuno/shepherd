@@ -276,12 +276,20 @@ func parseRexWhoami(_ out: String) -> (hostId: String?, principal: [String: Any]
 
 // The dialog a blocked Claude Code pane has open, read off its screen (`rex capture` text): the
 // block below the LAST horizontal rule, kept only if it holds a numbered option ("1. …") — an
-// AskUserQuestion or a permission prompt. The selection cursor (❯) and the key-hint footer (the
-// last line, when it mentions esc) are stripped, and the block is dedented. An idle input box's
-// last rule is followed by the shortcuts hint, never an option, so it reads nil. Only the screen's
-// tail is looked at — the capture carries the whole scrollback.
+// AskUserQuestion or a permission prompt. An idle input box's last rule is followed by the
+// shortcuts hint, never an option, so it reads nil. Only the screen's tail is looked at (the capture
+// carries the whole scrollback) — 400 lines, so a tall permission prompt (an edit's diff) still
+// reaches its rule.
+//
+// The result has the transcript's shape (formatBlockedPrompt): the question first — a one-line view
+// (the card's "? …") shows the question, not the dialog's tab header — then each option as
+// "  N. label — description", then any context above the question (a permission prompt's command).
+// The TUI chrome goes: the selection cursor (❯), the key-hint footer, the "Ask · <header>" tab row,
+// the question's quote bar (│), multiSelect checkboxes and their Submit row (kept as the transcript's
+// multi-select note). A pane too short for the whole dialog shows only some options; its "+N more
+// options" hint is kept so the reader knows. Measured on CLI 2.1.353 (2026-12-21).
 func pendingDialogFromScreen(_ screen: String) -> String? {
-    let lines = screen.split(separator: "\n", omittingEmptySubsequences: false).suffix(80)
+    let lines = screen.split(separator: "\n", omittingEmptySubsequences: false).suffix(400)
     guard let rule = lines.lastIndex(where: {
         let t = $0.trimmingCharacters(in: .whitespaces)
         return t.count >= 10 && t.allSatisfy { $0 == "─" }
@@ -297,9 +305,67 @@ func pendingDialogFromScreen(_ screen: String) -> String? {
     }
     trimBlankEnds()
     if block.last?.lowercased().contains("esc") == true { block.removeLast(); trimBlankEnds() }
-    guard block.contains(where: { $0.range(of: #"^\s*\d+\.\s+\S"#, options: .regularExpression) != nil }) else { return nil }
     let indent = block.filter { !$0.isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
-    return block.map { String($0.dropFirst(min(indent, $0.count))) }.joined(separator: "\n")
+    block = block.map { String($0.dropFirst(min(indent, $0.count))) }
+
+    // An option row: "N. [ ] label" (the checkbox only in a multiSelect). Its label's column decides
+    // which following rows are its description (indented to at least that column).
+    let optionPattern = try! NSRegularExpression(pattern: #"^(\s*)(\d+)\.\s+(\[[^\]]*\]\s+)?(\S.*)$"#)
+    func option(_ line: String) -> (number: String, label: String, column: Int, checkbox: Bool)? {
+        let ns = line as NSString
+        guard let m = optionPattern.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return (ns.substring(with: m.range(at: 2)), ns.substring(with: m.range(at: 4)),
+                m.range(at: 4).location, m.range(at: 3).location != NSNotFound)
+    }
+    guard let first = block.firstIndex(where: { option($0) != nil }) else { return nil }
+
+    // Before the first option: paragraphs. The last one is the question; the earlier ones are
+    // context — minus the tab header and the quote-bar fragments a resized pane leaves behind.
+    var paragraphs: [[String]] = [[]]
+    for line in block[..<first] {
+        if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if !paragraphs[paragraphs.count - 1].isEmpty { paragraphs.append([]) }
+        } else { paragraphs[paragraphs.count - 1].append(line) }
+    }
+    paragraphs.removeAll { $0.isEmpty }
+    func unquoted(_ line: String) -> String {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("│") { t = String(t.dropFirst()).trimmingCharacters(in: .whitespaces) }
+        return t
+    }
+    let question = paragraphs.popLast().map { $0.map(unquoted).joined(separator: " ") }
+    let context = paragraphs.filter { p in
+        !(p.count == 1 && p[0].trimmingCharacters(in: .whitespaces).hasPrefix("Ask "))
+            && !p.allSatisfy { $0.trimmingCharacters(in: .whitespaces).hasPrefix("│") }
+    }
+
+    var out: [String] = question.map { [$0] } ?? []
+    var multiSelect = false
+    var current: (number: String, label: String, column: Int, desc: [String])? = nil
+    func flush() {
+        guard let c = current else { return }
+        out.append("  \(c.number). \(c.label)" + (c.desc.isEmpty ? "" : " — " + c.desc.joined(separator: " ")))
+        current = nil
+    }
+    for line in block[first...] {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if let o = option(line) {
+            flush()
+            multiSelect = multiSelect || o.checkbox
+            current = (o.number, o.label, o.column, [])
+        } else if t.isEmpty {
+            continue
+        } else if let c = current, line.prefix(while: { $0 == " " }).count >= c.column {
+            current?.desc.append(t)
+        } else {
+            flush()
+            if !(multiSelect && t == "Submit") { out.append(t) }   // e.g. "↑ 2 more lines · +2 more options"
+        }
+    }
+    flush()
+    if multiSelect { out.append("  " + L("（複数選択可）", "(multi-select)")) }
+    for p in context { out.append(""); out.append(contentsOf: p) }
+    return out.joined(separator: "\n")
 }
 
 // A LOCAL Rex pane's screen text, for pendingDialogFromScreen. Another Mac's pane is never captured

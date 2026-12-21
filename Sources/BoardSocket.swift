@@ -372,6 +372,8 @@ final class BoardClient {
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var active = false
+    // Blocked episodes already logged with no question (remoteQuestionGaps). Reader thread only.
+    private var questionGapsSeen = Set<String>()
 
     init(host: String, addresses: [String], port: UInt16, store: RemoteBoardStore) {
         self.host = host
@@ -483,6 +485,13 @@ final class BoardClient {
         let now = Date()
         switch msg {
         case .snapshot(let name, _, let rows):
+            // Which path a "question with no options" took: a blocked row with no question here means
+            // the serving Mac had none (transcript unwritten, no Rex pane, or no dialog on its screen).
+            for r in remoteQuestionGaps(rows, seen: &questionGapsSeen) {
+                FileHandle.standardError.write(("remote \(host): blocked \(r.sessionId.prefix(8)) arrived with no question"
+                    + " (needs=\(r.needs == nil ? "nil" : "set") lastMessage=\(r.lastMessage == nil ? "nil" : "set")"
+                    + " backend=\(r.backend))\n").data(using: .utf8)!)
+            }
             store.updateIfPresent(host) {
                 $0.rows = rows; $0.hostName = name; $0.lastHeard = now; $0.connected = true; $0.note = nil
             }

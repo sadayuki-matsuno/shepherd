@@ -872,16 +872,23 @@ func headerStatusCounts(local: [AgentRow], remote: [AgentRow]) -> (blocked: Int,
 // A blocked card's one-line "? …" preview: the real question first (transcript / wire), then a
 // background worker's daemon `needs` (the decision it states), then the last thing it said. The
 // registry's generic waitingFor ("input needed" / "permission prompt") is never a candidate — it
-// would shadow both (fetchAgents keeps it out of `needs`).
+// would shadow both (fetchAgents keeps it out of `needs`). Only the first line: a question carries
+// its numbered options on the lines below (formatBlockedPrompt / pendingDialogFromScreen put the
+// question first), and those belong to the reply popover (replyPreviewText), not the card.
 func blockedPreviewText(_ row: AgentRow) -> String? {
     [row.question, row.needs, row.lastMessage].lazy
-        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }?
+        .split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
 }
 
 // The reply popover's text, in the same spirit as blockedPreviewText but with this Mac's own
 // transcript reads in front: the transcript's question, the row's question (a remote row's came over
 // the wire), the daemon's needs, the transcript's last text, then the row's lastMessage — the only
 // account a REMOTE row with no question has (no transcript here). nil = the caller's "couldn't read".
+// The questions arrive whole (question + numbered options). lastMessage is NOT whole: lastMessageFor
+// collapses it to its first line (≤160 chars) for the card, so a remote row that reaches it shows one
+// line — which only happens when the serving Mac had no question (the viewer logs that case once,
+// remoteQuestionGaps).
 func replyPreviewText(_ row: AgentRow, transcriptQuestion: String?, transcriptLast: String?) -> String? {
     [transcriptQuestion, row.question, row.needs, transcriptLast, row.lastMessage].lazy
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }

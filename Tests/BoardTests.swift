@@ -910,9 +910,12 @@ func runBoardTests() {
     """
 
     test("pendingDialogFromScreen: the open AskUserQuestion dialog from a real Rex capture") {
+        // Same shape as the transcript's formatBlockedPrompt: the question first (so a one-line view
+        // shows the question, not the "Ask · Drink" tab header), then each option with its
+        // description on the same line.
         expectEq(pendingDialogFromScreen(askScreen),
-                 "Ask · Drink\n\nTea or coffee?\n  1. Tea\n     green or black\n  2. Coffee\n     espresso\n  3. Type something else",
-                 "the dialog below the last rule, cursor and footer stripped, dedented")
+                 "Tea or coffee?\n  1. Tea — green or black\n  2. Coffee — espresso\n  3. Type something else",
+                 "the question, then its numbered options with descriptions")
     }
 
     test("pendingDialogFromScreen: a permission prompt reads too; an idle input box / plain text is nil") {
@@ -930,7 +933,8 @@ func runBoardTests() {
          Esc to cancel · Tab to amend
         """
         expectEq(pendingDialogFromScreen(permission),
-                 "Bash command\n\n  git clean -fdx\n\nDo you want to proceed?\n  1. Yes\n  2. No, and tell Claude what to do differently (esc)")
+                 "Do you want to proceed?\n  1. Yes\n  2. No, and tell Claude what to do differently (esc)\n\nBash command\n\n  git clean -fdx",
+                 "question and options first, the context after")
         let idle = """
         ⏺ Here is the plan:
           1. Read the file
@@ -973,10 +977,10 @@ func runBoardTests() {
         try? (#"{"type":"user","message":{"role":"user","content":"ask me tea or coffee"}}"# + "\n")
             .write(toFile: (dir as NSString).appendingPathComponent("\(sid).jsonl"), atomically: true, encoding: .utf8)
         let since = Date(timeIntervalSince1970: 1_800_000_500)
-        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen }).map { String($0.prefix(26)) },
-                 "Ask · Drink\n\nTea or coffee", "read from the screen")
-        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { nil }).map { String($0.prefix(26)) },
-                 "Ask · Drink\n\nTea or coffee", "the next refresh keeps it even if the capture fails")
+        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen }).map { String($0.prefix(23)) },
+                 "Tea or coffee?\n  1. Tea", "read from the screen")
+        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { nil }).map { String($0.prefix(23)) },
+                 "Tea or coffee?\n  1. Tea", "the next refresh keeps it even if the capture fails")
         expectNil(blockedQuestion(sessionId: sid, cwd: cwd, since: since.addingTimeInterval(30), screen: { nil }),
                   "a new blocked episode starts clean")
     }
@@ -997,7 +1001,7 @@ func runBoardTests() {
         let since = Date(timeIntervalSince1970: 1_800_000_900)
         let q = blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen })
         expect(q?.contains("Question A") == false, "the answered question is not shown")
-        expectEq(q.map { String($0.prefix(26)) }, "Ask · Drink\n\nTea or coffee", "read from the screen")
+        expectEq(q.map { String($0.prefix(23)) }, "Tea or coffee?\n  1. Tea", "read from the screen")
     }
 
     test("replyPreviewText: a remote row with no question / needs falls back to its wire lastMessage") {
@@ -1024,8 +1028,144 @@ func runBoardTests() {
         row.lastMessage = "an older turn's text"
         let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([row])])
         if case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "studio") {
-            expectEq(rows.first.flatMap(blockedPreviewText)?.hasPrefix("Ask · Drink"), true,
-                     "the card preview leads with the question, not the stale last message")
+            expectEq(rows.first.flatMap(blockedPreviewText), "Tea or coffee?",
+                     "the card preview is the question line, not the tab header or the stale last message")
         } else { expect(false, "snapshot expected") }
+    }
+
+    // Real `rex capture --trim` tails (CLI 2.1.353, 2026-12-21): a two-question dialog (tab header),
+    // a multiSelect one (quote bar, checkboxes, Submit), and the multiSelect one after its pane was
+    // shrunk to 70×12 (the rule rewrapped onto two lines; only some options fit, with a "+N more" hint).
+    let askTabsScreen = """
+    ⏺ 2つの質問をまとめて確認します。
+
+    RULE80
+      Ask  Drink   Snack   Submit
+
+      Tea or coffee?
+      ❯ 1. Tea
+           green or black
+        2. Coffee
+           espresso
+        3. Type something else
+
+      ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+    """.replacingOccurrences(of: "RULE80", with: String(repeating: "─", count: 80))
+
+    let askMultiScreen = """
+    ⏺ トッピングの希望を確認します。
+
+    RULE80
+      Ask · Toppings
+
+      │ Which toppings do you want on the pizza tonight, considering that we have
+      │ guests coming over who might have dietary restrictions?
+      ❯ 1. [ ] Cheese
+               mozzarella
+        2. [ ] Basil
+               fresh leaves
+        3. [ ] Olives
+               black
+        4. [ ] Type something else
+           Submit
+
+      ↑/↓ to navigate · space to toggle · esc to cancel
+    """.replacingOccurrences(of: "RULE80", with: String(repeating: "─", count: 80))
+
+    let askShortPaneScreen = """
+    ⏺ トッピングの希望を確認します。
+
+    RULE70
+    ──────────
+      Ask · Toppings
+
+      │ Which toppings do you want on the pizza tonight, considering that
+
+      │ Which toppings do you want on the pizza tonight, considering
+      │ that we have guests coming over who might have dietary
+      │ restrictions?
+        1. [ ] Cheese
+               mozzarella
+      ❯ 2. [ ] Basil
+               fresh leaves
+           Submit
+     ↑ 2 more lines · +2 more options
+      ↑/↓ to navigate · space to toggle · esc to cancel
+    """.replacingOccurrences(of: "RULE70", with: String(repeating: "─", count: 70))
+
+    test("pendingDialogFromScreen: a multi-question dialog drops the tab header and keeps the options") {
+        expectEq(pendingDialogFromScreen(askTabsScreen),
+                 "Tea or coffee?\n  1. Tea — green or black\n  2. Coffee — espresso\n  3. Type something else")
+    }
+
+    test("pendingDialogFromScreen: a multiSelect dialog — quote bar, checkboxes and Submit become the transcript's shape") {
+        expectEq(pendingDialogFromScreen(askMultiScreen),
+                 "Which toppings do you want on the pizza tonight, considering that we have guests coming over who might have dietary restrictions?\n"
+                 + "  1. Cheese — mozzarella\n  2. Basil — fresh leaves\n  3. Olives — black\n  4. Type something else\n"
+                 + "  " + L("（複数選択可）", "(multi-select)"))
+    }
+
+    test("pendingDialogFromScreen: a short pane keeps the options it shows and says how many are hidden") {
+        expectEq(pendingDialogFromScreen(askShortPaneScreen),
+                 "Which toppings do you want on the pizza tonight, considering that we have guests coming over who might have dietary restrictions?\n"
+                 + "  1. Cheese — mozzarella\n  2. Basil — fresh leaves\n↑ 2 more lines · +2 more options\n"
+                 + "  " + L("（複数選択可）", "(multi-select)"))
+    }
+
+    test("pendingDialogFromScreen: a dialog taller than 80 lines (a long diff above the options) still reads") {
+        let diff = (1...120).map { "   \($0) + let x\($0) = \($0)" }.joined(separator: "\n")
+        let screen = String(repeating: "─", count: 40) + "\n Edit file\n\n" + diff
+            + "\n\n Do you want to make this edit?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        expectEq(pendingDialogFromScreen(screen)?.hasPrefix("Do you want to make this edit?\n  1. Yes\n  2. No"), true,
+                 "the rule above a long dialog is still found")
+    }
+
+    test("blockedPreviewText: the card shows only the question line; the reply popover keeps the options") {
+        var r = makeRow(sessionId: "c1", status: "blocked")
+        r.question = pendingDialogFromScreen(askScreen)
+        r.lastMessage = "an older turn's text"
+        expectEq(blockedPreviewText(r), "Tea or coffee?", "one line on the card")
+        expectEq(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil),
+                 "Tea or coffee?\n  1. Tea — green or black\n  2. Coffee — espresso\n  3. Type something else",
+                 "the popover gets the question and every option")
+        let transcriptQ = formatBlockedPrompt(name: "AskUserQuestion", input: ["questions": [[
+            "question": "Tea or coffee?",
+            "options": [["label": "Tea", "description": "green or black"], ["label": "Coffee", "description": "espresso"]]]]])
+        r.question = transcriptQ
+        expectEq(blockedPreviewText(r), "Tea or coffee?", "the transcript form: the question line too")
+        expectEq(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil),
+                 "Tea or coffee?\n  1. Tea — green or black\n  2. Coffee — espresso")
+        expectEq(replyPreviewText(makeRow(sessionId: "c2", status: "blocked"), transcriptQuestion: transcriptQ, transcriptLast: "x"),
+                 "Tea or coffee?\n  1. Tea — green or black\n  2. Coffee — espresso",
+                 "a local transcript question reaches the popover with its options")
+    }
+
+    test("wire: a screen-read question crosses to another Mac with every option intact") {
+        for screen in [askScreen, askTabsScreen, askMultiScreen] {
+            var row = makeRow(sessionId: "w1", status: "blocked", backend: .rex)
+            row.question = pendingDialogFromScreen(screen)
+            row.lastMessage = "said earlier"
+            let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([row])])
+            guard case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "studio"), let r = rows.first else {
+                expect(false, "snapshot expected"); continue
+            }
+            expectEq(r.question, row.question, "no trim / cap / collapse on the wire")
+            let popover = replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil) ?? ""
+            expect(popover.contains("  1. ") && popover.contains("  2. "), "the viewer's popover lists the options: \(popover)")
+            expect(!(blockedPreviewText(r) ?? "").contains("\n"), "the viewer's card line is one line")
+        }
+    }
+
+    test("remoteQuestionGaps: a blocked remote row with no question is reported once per episode") {
+        var seen = Set<String>()
+        var blocked = makeRow(sessionId: "g1", status: "blocked")
+        blocked.remoteHost = "studio"
+        var asked = makeRow(sessionId: "g2", status: "blocked"); asked.remoteHost = "studio"; asked.question = "Q?"
+        let working = makeRow(sessionId: "g3", status: "working")
+        expectEq(remoteQuestionGaps([blocked, asked, working], seen: &seen).map(\.sessionId), ["g1"])
+        expectEq(remoteQuestionGaps([blocked], seen: &seen).count, 0, "the same episode is logged once")
+        var later = makeRow(sessionId: "g1", status: "blocked", statusSince: Date(timeIntervalSince1970: 1_800_000_000))
+        later.remoteHost = "studio"
+        expectEq(remoteQuestionGaps([later], seen: &seen).map(\.sessionId), ["g1"], "a new blocked episode is logged again")
     }
 }

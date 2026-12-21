@@ -260,3 +260,13 @@ func fakeRemoteBoards(now: Date = Date()) -> [(host: String, rows: [AgentRow])] 
     guard case .snapshot(_, _, let parsed)? = parseBoardLine(line, via: "studio") else { return [] }
     return [("studio", parsed)]
 }
+
+// Diagnostic: the blocked remote rows that arrived with no question (the viewer's popover then has
+// only the one-line lastMessage), each blocked episode once — `seen` holds host|session|statusSince.
+func remoteQuestionGaps(_ rows: [AgentRow], seen: inout Set<String>) -> [AgentRow] {
+    rows.filter { r in
+        guard r.status == "blocked", (r.question ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        return seen.insert("\(r.remoteHost ?? "")|\(r.sessionId)|\(r.statusSince.timeIntervalSince1970)").inserted
+    }
+}
