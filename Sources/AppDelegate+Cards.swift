@@ -918,6 +918,26 @@ extension AppDelegate {
     // ⌘-click on a blocked, sendable card jumps straight to the reply box (D2); right-click opens
     // the context menu (D1); file drop sends to the session (D3, unchanged).
     func wireCardActions(_ card: RowView, row: AgentRow) {
+        if let host = row.remoteHost {
+            // Another Mac's session (Rex stage 2): click focuses its Rex pane there, ⌘-click / the
+            // menu replies; no file drop (the paths would be this Mac's), no stop / capture.
+            if row.rexPane != nil {
+                card.onClick = { [weak self] in self?.openRow(row) }
+                card.toolTip = L("\(host) のセッション。クリック: Rex でペインを開く / 右クリック: メニュー",
+                                 "a session on \(host). click: focus its pane in Rex / right-click: menu")
+            } else {
+                card.toolTip = L("\(host) のセッション（Rex のペインではないため、ここからは開けません）",
+                                 "a session on \(host) — not in a Rex pane, so it can't be opened from here")
+            }
+            if row.status == "blocked", row.replyable {
+                card.onCmdClick = { [weak self, weak card] in if let c = card { self?.showReply(for: row, from: c) } }
+            }
+            card.menuProvider = { [weak self, weak card] in
+                guard let self = self, let card = card else { return nil }
+                return self.buildCardMenu(for: row, anchor: card)
+            }
+            return
+        }
         if row.backend == .zellij {
             card.onClick = { [weak self] in self?.openRow(row) }
             card.toolTip = L("クリック: zellij を開く / 右クリック: メニュー", "click: attach zellij / right-click: menu")
@@ -1019,7 +1039,9 @@ extension AppDelegate {
         } else if let prLink = row.links.first(where: { $0.label == "PR" }), let url = URL(string: prLink.url) {
             menu.addItem(ClosureMenuItem(L("PR を開く ↗", "Open PR ↗")) { NSWorkspace.shared.open(url) })
         }
-        if sendable {
+        // Remote-control / capture act on this Mac's screen and the session's own process — not for
+        // another Mac's row (Rex stage 2: display, click and reply only).
+        if sendable, row.remoteHost == nil {
             menu.addItem(ClosureMenuItem(L("遠隔操作（/remote-control）", "Remote-control")) { [weak self] in self?.remoteControlRow(row) })
             menu.addItem(ClosureMenuItem(L("範囲を撮影して送る", "Capture a region & send")) { [weak self] in self?.captureAndSendRow(row) })
         }

@@ -377,7 +377,9 @@ extension AppDelegate {
     // One repo group as a fixed-width column entry: an emphasized header (B7) over its threaded
     // cards, all wrapped in a tinted panel so the group's extent is unmistakable (修正2). Collapsing
     // hides the cards but keeps the column-width slot (B1).
-    func sectionColumnView(_ section: RepoSection, manual: Bool) -> SectionPanelView {
+    // `remote` (another Mac's group, AppDelegate+Remote): the header can't be dragged into the local
+    // layout and has no column actions.
+    func sectionColumnView(_ section: RepoSection, manual: Bool, remote: Bool = false) -> SectionPanelView {
         let key = repoGroupKey(section)
         let collapsed = collapsedRepos.contains(key)
         let inner = columnWidth - repoPanelPad * 2
@@ -386,7 +388,8 @@ extension AppDelegate {
         col.alignment = .leading
         col.spacing = 6
         col.translatesAutoresizingMaskIntoConstraints = false
-        col.addArrangedSubview(repoColumnHeader(section, key: key, collapsed: collapsed, manual: manual, width: inner))
+        col.addArrangedSubview(repoColumnHeader(section, key: key, collapsed: collapsed, manual: manual, width: inner,
+                                                remote: remote))
         if !collapsed {
             // Finished background records are history, not sessions: they leave the tree and fold into
             // one archive lane under the live cards (2026-07-09). A repo of nothing but records is
@@ -515,14 +518,17 @@ extension AppDelegate {
     // Column header (B7): a collapse caret + repo name (15/heavy) + count over a hairline underline.
     // Pin / reorder / idle-close actions now live in the header's right-click menu (v5fix4 #2) instead
     // of on-face buttons, so the header stays clean; the caret still toggles collapse on click.
-    func repoColumnHeader(_ section: RepoSection, key: String, collapsed: Bool, manual: Bool, width: CGFloat) -> NSView {
+    func repoColumnHeader(_ section: RepoSection, key: String, collapsed: Bool, manual: Bool, width: CGFloat,
+                          remote: Bool = false) -> NSView {
         let urgent = section.rows.contains { $0.status == "blocked" }
         let container = HeaderView()
         container.translatesAutoresizingMaskIntoConstraints = false
-        container.repoKey = key
-        container.onDragBegin = { [weak self] in self?.lastDragAt = Date() }
-        container.toolTip = L("ドラッグ: 列を移動 / 右クリック: 列の操作（idle一括クローズ）", "drag: move to a column / right-click: column actions (close idle)")
-        container.menuProvider = { [weak self] in self?.buildColumnHeaderMenu(key: key, manual: manual) }
+        if !remote {   // an empty repoKey disables the drag (HeaderView)
+            container.repoKey = key
+            container.onDragBegin = { [weak self] in self?.lastDragAt = Date() }
+            container.toolTip = L("ドラッグ: 列を移動 / 右クリック: 列の操作（idle一括クローズ）", "drag: move to a column / right-click: column actions (close idle)")
+            container.menuProvider = { [weak self] in self?.buildColumnHeaderMenu(key: key, manual: manual) }
+        }
 
         let caret = HoverButton(title: "")
         caret.isBordered = false
@@ -1144,6 +1150,7 @@ extension AppDelegate {
         // Built ahead of the sessions body so the empty-state height math below can count it —
         // measuring only what precedes the empty state pushed the ARTIFACTS section below the
         // fold in the fixed size modes.
+        let remoteViews = remoteSectionViews()
         let artifactViews = artifactsSectionViews()
         let routineViews = routinesSectionViews()
         views.append(sessionsSectionBar(rows: filtered))
@@ -1152,8 +1159,8 @@ extension AppDelegate {
         } else {
             if let status = status { views.append(status) }
             if let rows = filtered, rows.isEmpty {
-                (views + artifactViews + routineViews).forEach { $0.layoutSubtreeIfNeeded() }
-                let chrome = views + artifactViews + routineViews
+                (views + remoteViews + artifactViews + routineViews).forEach { $0.layoutSubtreeIfNeeded() }
+                let chrome = views + remoteViews + artifactViews + routineViews
                 let headerHeight = chrome.reduce(0) { $0 + $1.fittingSize.height }
                     + stack.spacing * CGFloat(max(0, chrome.count - 1))
                 views.append(emptyStateView(headerHeight: headerHeight))
@@ -1164,12 +1171,14 @@ extension AppDelegate {
                 views.append(columnsView(groupByRepo(rows)))
             }
         }
+        views.append(contentsOf: remoteViews)
         views.append(contentsOf: artifactViews)
         views.append(contentsOf: routineViews)
         // Remember which sessions we've shown (new ones fade in next time) and their rendered state
         // (a change animates the rail colour) — B4. Updated after the body is built.
         if let rows = filtered {
-            knownSessions = Set(rows.map { $0.sessionId })
+            // Remote rows too — otherwise every remote card would fade in again on each rebuild.
+            knownSessions = Set((rows + displayedRemoteBoards.flatMap { $0.state.rows }).map { $0.sessionId })
             renderedStatus = Dictionary(rows.map { ($0.sessionId, $0.status) }, uniquingKeysWith: { a, _ in a })
         }
 

@@ -268,6 +268,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NST
     var helpPopover: NSPopover?
     var helpEscMonitor: Any?
     var helpClickMonitor: Any?
+    // Rex stage 2 (#39, AppDelegate+Remote): this Mac's board socket, the relay that brings the
+    // other Macs' boards in, and which host sections are folded (persisted).
+    var boardServer: BoardServer?
+    var rexRelay: RexRelay?
+    var remoteHostsCollapsed: Set<String> = Set(defaults.stringArray(forKey: "remoteHostsCollapsed") ?? [])
+    var remoteRebuildWork: DispatchWorkItem?
 }
 
 // Fixture seams for staged captures / self-checks (same vars the tests override): point the two

@@ -36,7 +36,9 @@ extension AppDelegate {
         guard let button = statusItem?.button else { return }
         if statusHoverPanel != nil { fillStatusHover() }
         // ヘッダーの「応答待ち」ピルと同じ 24h フィルタ後の rows で数える（盤面と数字を揃える）。
-        let count = attentionCount(rows: applyFilter(lastRows ?? []), routines: displayedRoutines)
+        // Other Macs' current (non-stale) rows count too — a blocked session there is the point of
+        // watching it.
+        let count = attentionCount(rows: applyFilter((lastRows ?? []) + displayedRemoteRows), routines: displayedRoutines)
         guard count != statusItemCount else { return }
         statusItemCount = count
         let mark = (markIcon?.copy() as? NSImage) ?? NSImage()

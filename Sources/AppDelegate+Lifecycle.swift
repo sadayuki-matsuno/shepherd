@@ -47,6 +47,7 @@ extension AppDelegate {
     // Clear and release the deck when Shepherd quits, so it doesn't keep showing a
     // stale board. Runs synchronously during termination (menu → Quit).
     func applicationWillTerminate(_ notification: Notification) {
+        stopRemoteBoards()   // SIGTERM the relay's forwards (rex closes their blocks) + drop board.sock
         blinkTimer?.invalidate()
         guard let d = deck else { return }
         deck = nil
@@ -171,7 +172,10 @@ extension AppDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh()
+            // The relay's heartbeat: (re)start forwards, resubscribe dropped hosts — off-main.
+            self?.rexRelay?.tick()
         }
+        startRemoteBoards()
         refresh()
 
     }
@@ -203,6 +207,15 @@ extension AppDelegate {
         w("ARTIFACTS \(artifacts.count)")
         for a in artifacts {
             w("  \(a.softDeleted ? "×" : "·") \(a.favicon ?? "-") \(a.title ?? String(a.slug.prefix(8))) | repo=\(a.repoName ?? "-") slug=\(a.slug.prefix(8)) api=\(a.lastSeenInAPI != nil)")
+        }
+        // Remote hosts (Rex stage 2) — only the SHEPHERD_FAKE_REMOTE seam in fixture mode.
+        if ProcessInfo.processInfo.environment["SHEPHERD_FAKE_REMOTE"] != nil {
+            for b in fakeRemoteBoards() {
+                w("REMOTE \(b.host) rows=\(b.rows.count)")
+                for r in b.rows {
+                    w("  [\(r.backend)] \(r.status) \(r.label) rex=\(r.rexPane.map { "\($0.blockId)@\($0.host ?? "-")" } ?? "-")")
+                }
+            }
         }
         // Tree view: repo grouping + child-session nesting exactly as the HUD lays it out.
         w("TREE")
@@ -344,8 +357,10 @@ extension AppDelegate {
             FileHandle.standardError.write(line.data(using: .utf8)!)
             DispatchQueue.main.async {
                 self.lastRows = rows
+                // Push to subscribed Macs (the server dedupes an unchanged board into a heartbeat).
+                self.boardServer?.publish(rows: rows)
                 if let disk { self.diskSpace = disk }   // a failed read keeps the last value
-                self.updateReplyWaiting(rows: rows)
+                self.updateReplyWaiting(rows: rows + self.displayedRemoteRows)
                 self.updateSleepAssertions(rows: rows)
                 self.updateStatusItem()   // rebuild が保留されてもメニューバーの数字は止めない
                 if self.canRebuildNow() { self.rebuild(rows: rows) }

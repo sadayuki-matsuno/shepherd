@@ -10,6 +10,11 @@ extension AppDelegate {
         // A stop/rm in flight: the card is inert, and the Stream Deck keys (which bypass the card's
         // wiring) must not attach to a session that's being torn down.
         guard !deletingSessions.contains(row.sessionId) else { return }
+        // Another Mac's session: only its Rex pane is reachable from here (`rex -S <host>`).
+        if row.remoteHost != nil {
+            if let pane = row.rexPane { jumpToRex(pane) }
+            return
+        }
         if row.backend == .zellij, let zs = row.zellijSession {
             jumpToZellij(zs, paneId: row.zellijPaneId)
         } else if row.backend == .vscode {
@@ -63,7 +68,7 @@ extension AppDelegate {
         DispatchQueue.global(qos: .userInitiated).async {
             let focused = rexFocusPane(pane)
             let opened = runCommand(["/usr/bin/open", "-b", bundleId]) != nil
-            self.activateLog("rex jump block=\(pane.blockId) window=\(pane.windowId ?? "-") server=\(pane.server ?? "-") focus=\(focused ? "ok" : "failed") open=\(opened ? "ok" : "failed")")
+            self.activateLog("rex jump block=\(pane.blockId) window=\(pane.windowId ?? "-") server=\(pane.server ?? "-") host=\(pane.host ?? "-") focus=\(focused ? "ok" : "failed") open=\(opened ? "ok" : "failed")")
             if !focused {
                 DispatchQueue.main.async {
                     self.flashHint(L("Rex のペインにフォーカスできませんでした（ペインが閉じられたか、rex が見つかりません）",
