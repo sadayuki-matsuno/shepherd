@@ -13,7 +13,7 @@ import Foundation
 // Messages: {"proto":1,"type":"snapshot","host":<hostname>,"at":<epoch s>,"rows":[…]},
 //           {"proto":1,"type":"heartbeat","at":<epoch s>}.
 // Only LOCAL rows are served: a remote row never goes back out, so two Macs watching each other
-// can't loop. Local-only facts (pid, zellij session/pane, editor bundle id, config dir, the pane's
+// can't loop. Local-only facts (pid — only whether there is one, `hasProcess` — zellij session/pane, editor bundle id, config dir, the pane's
 // REX_SERVER path) are dropped — nothing on another Mac can use them. Pure functions here; the
 // socket IO lives in BoardServer.swift / BoardClient.swift.
 
@@ -63,6 +63,9 @@ func boardRowsPayload(_ rows: [AgentRow], questions: [String: String]) -> [[Stri
             "sessionId": r.sessionId, "status": r.status, "label": r.label, "cwd": r.cwd,
             "dirName": r.dirName, "dirPath": r.dirPath, "isWorktree": r.isWorktree,
             "statusSince": r.statusSince.timeIntervalSince1970,
+            // Whether a process stands behind the row (the pid itself stays here): tells the viewer a
+            // live bg worker from a finished record. Absent from older peers = unknown.
+            "hasProcess": r.pid != nil,
             "backend": { switch r.backend { case .zellij: return "zellij"; case .vscode: return "vscode"
                                             case .rex: return "rex"; case .other: return "other" } }(),
         ]
@@ -218,6 +221,7 @@ private func remoteRow(_ o: [String: Any], host: String) -> AgentRow? {
                        shellRunning: o["shellRunning"] as? Bool ?? false, monitors: monitors,
                        contextWindowTokens: o["contextWindow"] as? Int, rexPane: pane)
     row.remoteHost = host
+    row.remoteHasProcess = o["hasProcess"] as? Bool
     return row
 }
 

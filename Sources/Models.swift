@@ -258,6 +258,10 @@ struct AgentRow {
     var remoteHost: String? = nil      // a row from another Mac's board (Rex stage 2): that host's
                                        // Rex label. Display + click + reply only — no pid, cwd or
                                        // transcript of it exists here (BoardProtocol.swift)
+    var remoteHasProcess: Bool? = nil  // remote rows only: does that Mac have a process behind it (its
+                                       // pid != nil — the pid itself doesn't cross the wire). Tells a
+                                       // live bg worker from a finished record. nil = an older peer
+                                       // that doesn't say: neither archived nor marked parked
 
     // What this session runs on, as chip text ("zellij" / "VS Code" / "Ghostty" / "claude -p" …).
     var runtime: String? {
@@ -868,8 +872,10 @@ func minimizeButtonHidesHUD(minimized: Bool, action: MinimizeAction) -> Bool {
 // says so: a plain 🅿 chip while freshly parked, escalating to the parked duration plus a stop nudge
 // once it has sat ≥30min. A working background agent is busy, not parked; a pid-less background row
 // is a finished record with nothing running to point at.
+// A remote row has no pid here — its hasProcess flag stands in for it.
 func parkedChip(_ row: AgentRow, now: Date = Date()) -> (label: String, color: NSColor)? {
-    guard row.isBackground, row.pid != nil, row.status == "idle" else { return nil }
+    let hasProcess = row.remoteHost == nil ? row.pid != nil : row.remoteHasProcess == true
+    guard row.isBackground, hasProcess, row.status == "idle" else { return nil }
     let parked = now.timeIntervalSince(row.statusSince)
     // Text only — the chip's leading parkingsign symbol is added by the UI (tinyChip(symbol:)).
     return parked >= 1800
@@ -881,11 +887,15 @@ func parkedChip(_ row: AgentRow, now: Date = Date()) -> (label: String, color: N
 // records (`removableRecord`) that only `claude attach` / `claude rm` can act on (2026-07-09).
 // The board draws `live` as its usual tree and folds `records` into one archive lane below it, so a
 // dead record never sits next to a live done/idle card pretending to be reachable.
+// Another Mac's record folds too (by its hasProcess flag — removableRecord stays local-only, since
+// `claude rm` here can't reach it); an older peer that doesn't send the flag stays live.
 func partitionRecords(_ rows: [AgentRow]) -> (live: [AgentRow], records: [AgentRow]) {
     var live: [AgentRow] = []
     var records: [AgentRow] = []
     for row in rows {
-        if removableRecord(row) != nil { records.append(row) } else { live.append(row) }
+        let finished = row.remoteHost == nil ? removableRecord(row) != nil
+                                             : row.isBackground && row.remoteHasProcess == false
+        if finished { records.append(row) } else { live.append(row) }
     }
     return (live, records)
 }

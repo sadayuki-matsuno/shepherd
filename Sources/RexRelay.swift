@@ -82,6 +82,62 @@ func orphanForwardPids(_ psOut: String, localSocket: String) -> [Int32] {
     }
 }
 
+// Is a host label this Mac? nil = can't tell (our own `rex whoami` gave no host id): the caller
+// must neither decide nor cache — treating it as "not self" would relay this Mac to itself and
+// show every local card twice. A host that reports no id while we have one isn't us.
+func relaySelfDecision(remoteHostId: String?, localHostId: String?) -> Bool? {
+    guard let localHostId else { return nil }
+    return remoteHostId == localHostId
+}
+
+// How long a host check holds: a decided self / not-self answer 10 min; an unreachable host
+// (isSelf nil) 90 s — each retry is a `rex -S <host> whoami` that can take its full 5 s timeout.
+func relayCheckFresh(isSelf: Bool?, at: Date, now: Date) -> Bool {
+    now.timeIntervalSince(at) < (isSelf == nil ? 90 : 600)
+}
+
+// The relay's state that must be reachable without its serial queue — that queue can be busy for
+// tens of seconds with `rex` calls, and the app's quit must not wait behind it. Lock-guarded:
+// shutting down, whether a reconcile is queued or running (ticks coalesce into it), and the forward
+// processes alive right now (so quit can terminate them directly).
+final class RelayControl {
+    private let lock = NSLock()
+    private var shuttingDown = false
+    private var reconcileClaimed = false
+    private var children: [Process] = []
+
+    var isShuttingDown: Bool { lock.lock(); defer { lock.unlock() }; return shuttingDown }
+
+    // true = the caller enqueues a reconcile; false = one is already pending/running, or we're quitting.
+    func claimReconcile() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if shuttingDown || reconcileClaimed { return false }
+        reconcileClaimed = true
+        return true
+    }
+
+    func finishReconcile() { lock.lock(); reconcileClaimed = false; lock.unlock() }
+
+    // Track a started child. false = quit already began: the caller terminates it itself.
+    func adopt(_ p: Process) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if shuttingDown { return false }
+        children.append(p)
+        return true
+    }
+
+    func release(_ p: Process) { lock.lock(); children.removeAll { $0 === p }; lock.unlock() }
+
+    // Begin quitting; returns the children to terminate.
+    func shutDown() -> [Process] {
+        lock.lock(); defer { lock.unlock() }
+        shuttingDown = true
+        let all = children
+        children = []
+        return all
+    }
+}
+
 final class RexRelay {
     let store: RemoteBoardStore
     let socketDir: String
@@ -96,35 +152,41 @@ final class RexRelay {
     private var forwards: [String: Forward] = [:]
     private var hosts: (labels: [String], at: Date)?
     private var localHostId: String?
-    // host label → (is it this Mac?, when checked). A label can point back at this Mac when Macs
-    // share a Rex home (every device following it sees the same host list).
-    private var selfCheck: [String: (isSelf: Bool, at: Date)] = [:]
-    private var shuttingDown = false
+    // host label → (is it this Mac?, when checked); isSelf nil = unreachable then (negative cache,
+    // relayCheckFresh). A label can point back at this Mac when Macs share a Rex home (every device
+    // following it sees the same host list).
+    private var selfCheck: [String: (isSelf: Bool?, at: Date)] = [:]
+    private let control = RelayControl()
 
     init(store: RemoteBoardStore, socketDir: String) {
         self.store = store
         self.socketDir = socketDir
     }
 
-    // Called from the 30 s fallback timer (and at launch). All work on the relay queue.
-    func tick() { queue.async { self.reconcile() } }
-
-    // App quit: stop every forward (SIGTERM — rex closes its blocks) and wait briefly — bounded, so
-    // a forward that ignores the signal can't hang the quit (it is an orphan the next launch kills).
-    func stopAll() {
-        queue.sync {
-            shuttingDown = true
-            for (_, f) in forwards { f.client.disconnect(); f.process?.terminate() }
-            let deadline = Date().addingTimeInterval(2)
-            while Date() < deadline, forwards.values.contains(where: { $0.process?.isRunning == true }) {
-                usleep(50_000)
-            }
-            forwards = [:]
+    // Called from the 30 s fallback timer, at launch and after a forward fails. All work on the relay
+    // queue; a tick while a reconcile is pending or running is dropped (it would only queue behind
+    // the same slow `rex` calls).
+    func tick() {
+        guard control.claimReconcile() else { return }
+        queue.async {
+            self.reconcile()
+            self.control.finishReconcile()
         }
     }
 
+    // App quit, on the main thread: never touches the relay queue (a reconcile may be mid-`rex` call
+    // for many seconds). Flags the shutdown, SIGTERMs every forward (rex closes its blocks) and waits
+    // briefly — bounded, so a forward that ignores the signal can't hang the quit (it is an orphan the
+    // next launch kills). A forward the running reconcile starts after this is killed by start().
+    func stopAll() {
+        let children = control.shutDown()
+        for p in children { p.terminate() }
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, children.contains(where: { $0.isRunning }) { usleep(50_000) }
+    }
+
     private func reconcile() {
-        guard !shuttingDown, rexBin != nil else { return }
+        guard !control.isShuttingDown, rexBin != nil else { return }
         let now = Date()
         if hosts == nil || now.timeIntervalSince(hosts!.at) > 120 {
             if let out = rexCommand(["hosts", "--json"], server: nil, timeout: 10), let labels = parseRexHosts(out) {
@@ -136,36 +198,47 @@ final class RexRelay {
         if localHostId == nil {
             localHostId = rexCommand(["whoami", "--json"], server: nil, timeout: 5).flatMap(parseRexWhoami)?.hostId
         }
-        var wanted: [String] = []
-        for label in hosts?.labels ?? [] {
-            if let c = selfCheck[label], now.timeIntervalSince(c.at) < 600 {
-                if !c.isSelf { wanted.append(label) }
-                continue
-            }
-            guard let who = rexCommand(["whoami", "--json"], server: nil, host: label, timeout: 5).flatMap(parseRexWhoami)
-            else {
-                // Unreachable now. A running forward keeps running (it reconnects by itself); a host
-                // never reached yet gets its section with the reason, and is retried next tick.
-                if forwards[label] != nil { wanted.append(label) }
-                else { store.update(label) { $0.note = L("Rex で接続できません", "unreachable over Rex") } }
-                continue
-            }
-            let isSelf = who.hostId != nil && who.hostId == localHostId
-            selfCheck[label] = (isSelf, now)
-            if !isSelf { wanted.append(label) }
+        // Without our own host id no label can be told from this Mac — decide nothing this tick.
+        guard let localHostId else { return }
+        let labels = hosts?.labels ?? []
+        // Whoami every host whose check is stale, concurrently: one unreachable host costs its 5 s
+        // timeout once, not once per host in a row.
+        let due = labels.filter { l in selfCheck[l].map { !relayCheckFresh(isSelf: $0.isSelf, at: $0.at, now: now) } ?? true }
+        var answers = [String?](repeating: nil, count: due.count)
+        let answersLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: due.count) { i in
+            let id = rexCommand(["whoami", "--json"], server: nil, host: due[i], timeout: 5)
+                .flatMap(parseRexWhoami).map { $0.hostId ?? "" }   // "" = reached, but no host id
+            answersLock.lock(); answers[i] = id; answersLock.unlock()
         }
+        for (i, label) in due.enumerated() {
+            let isSelf = answers[i].flatMap { relaySelfDecision(remoteHostId: $0.isEmpty ? nil : $0, localHostId: localHostId) }
+            selfCheck[label] = (isSelf, now)
+        }
+        var wanted: [String] = []
+        var keep = Set<String>()   // store entries to keep: wanted + never-reached unreachable labels
+        for label in labels {
+            switch selfCheck[label]?.isSelf {
+            case false?: wanted.append(label)
+            case true?: break
+            case nil:
+                // Unreachable. A running forward keeps running (it reconnects by itself); a host
+                // never reached yet gets its section with the reason, and is retried once the
+                // negative cache lapses.
+                if forwards[label] != nil { wanted.append(label) }
+                else { store.update(label) { $0.note = L("Rex で接続できません", "unreachable over Rex") }; keep.insert(label) }
+            }
+        }
+        keep.formUnion(wanted)
         let plan = relayHostPlan(wanted: wanted, running: Array(forwards.keys))
         for host in plan.stop {
             forwards[host]?.client.disconnect()
             forwards[host]?.process?.terminate()
             forwards[host] = nil
-            store.remove(host)
         }
-        // A label that disappeared from rex hosts without ever getting a forward (unreachable) still
-        // has a note-only section; drop it with the label.
-        for host in store.all().keys where !(hosts?.labels ?? []).contains(host) && forwards[host] == nil {
-            store.remove(host)
-        }
+        // Everything else goes: a stopped host, a label gone from rex hosts, and a label that once
+        // showed "unreachable" but turned out to be this Mac.
+        store.retain(keep)
         for host in wanted {
             if forwards[host] == nil {
                 forwards[host] = Forward(client: BoardClient(host: host, socketPath: relaySocketPath(dir: socketDir, host: host),
@@ -209,8 +282,9 @@ final class RexRelay {
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice   // stderr is inherited: errors land in Shepherd's log
         p.terminationHandler = { [weak self] proc in
+            self?.control.release(proc)
             self?.queue.async {
-                guard let self, !self.shuttingDown, self.forwards[host]?.process === proc else { return }
+                guard let self, !self.control.isShuttingDown, self.forwards[host]?.process === proc else { return }
                 let ranFor = Date().timeIntervalSince(self.forwards[host]?.startedAt ?? Date())
                 FileHandle.standardError.write("relay \(host): forward exited \(proc.terminationStatus) after \(Int(ranFor))s\n".data(using: .utf8)!)
                 self.forwards[host]?.process = nil
@@ -218,6 +292,8 @@ final class RexRelay {
             }
         }
         do { try p.run() } catch { failed(host, ranFor: 0, note: L("rex forward を起動できません", "couldn't start rex forward")); return }
+        // Quit began while this reconcile was busy: stopAll() has already collected the children.
+        guard control.adopt(p) else { p.terminate(); return }
         f.process = p
         f.startedAt = Date()
         forwards[host] = f
@@ -238,6 +314,6 @@ final class RexRelay {
         f.notBefore = Date().addingTimeInterval(next.delay)
         forwards[host] = f
         store.update(host) { $0.note = note }
-        queue.asyncAfter(deadline: .now() + next.delay + 0.1) { [weak self] in self?.reconcile() }
+        queue.asyncAfter(deadline: .now() + next.delay + 0.1) { [weak self] in self?.tick() }
     }
 }

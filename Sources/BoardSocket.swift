@@ -203,6 +203,26 @@ final class RemoteBoardStore {
         onChange?()
     }
 
+    // For a client's reader: write only into a host the relay still holds. A reader outlives its
+    // host's removal by a moment (its exit, an in-flight line) and must not resurrect the section.
+    func updateIfPresent(_ host: String, _ change: (inout RemoteBoardState) -> Void) {
+        lock.lock()
+        let had = states[host] != nil
+        if had { change(&states[host]!) }
+        lock.unlock()
+        if had { onChange?() }
+    }
+
+    // Drop every host not in `keep` (the relay's wanted + still-unreachable labels).
+    func retain(_ keep: Set<String>) {
+        lock.lock()
+        let before = states.count
+        states = states.filter { keep.contains($0.key) }
+        let changed = states.count != before
+        lock.unlock()
+        if changed { onChange?() }
+    }
+
     func remove(_ host: String) {
         lock.lock()
         let had = states.removeValue(forKey: host) != nil
@@ -230,11 +250,13 @@ final class BoardClient {
 
     var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
 
+    // The host's entry is made here, by the relay's call; the reader only updates it while present.
     func connect() {
         lock.lock()
         if active { lock.unlock(); return }
         active = true
         lock.unlock()
+        store.update(host) { _ in }
         let t = Thread { [self] in run() }
         t.name = "shepherd.board.client.\(host)"
         t.start()
@@ -254,7 +276,7 @@ final class BoardClient {
             if fd >= 0 { close(fd); fd = -1 }
             active = false
             lock.unlock()
-            store.update(host) { $0.connected = false }
+            store.updateIfPresent(host) { $0.connected = false }
         }
         guard var addr = unixAddress(socketPath) else { return }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -287,13 +309,13 @@ final class BoardClient {
         let now = Date()
         switch msg {
         case .snapshot(let name, _, let rows):
-            store.update(host) {
+            store.updateIfPresent(host) {
                 $0.rows = rows; $0.hostName = name; $0.lastHeard = now; $0.connected = true; $0.note = nil
             }
         case .heartbeat:
-            store.update(host) { $0.lastHeard = now; $0.connected = true }
+            store.updateIfPresent(host) { $0.lastHeard = now; $0.connected = true }
         case .error(let code):
-            store.update(host) { $0.note = L("相手の Shepherd が要求を拒否（\(code)）", "the remote Shepherd refused (\(code))") }
+            store.updateIfPresent(host) { $0.note = L("相手の Shepherd が要求を拒否（\(code)）", "the remote Shepherd refused (\(code))") }
         }
     }
 }

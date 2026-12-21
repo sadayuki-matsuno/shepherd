@@ -377,4 +377,111 @@ func runBoardTests() {
         expect(waitUntil(3) { store.state(for: "studio")?.connected == false }, "a drop is noticed")
         expectEq(store.state(for: "studio")?.rows.count, 1, "rows stay (dimmed by staleness), not wiped")
     }
+
+    test("boardRowsPayload/parseBoardLine: hasProcess crosses the wire (pid itself never does)") {
+        let live = makeRow(sessionId: "c1000000-live", status: "idle", isBackground: true, pid: 77)
+        let record = makeRow(sessionId: "c2000000-done", status: "idle", isBackground: true)
+        let payload = boardRowsPayload([live, record], questions: [:])
+        expectEq(payload.map { $0["hasProcess"] as? Bool }, [true, false])
+        expect(payload.allSatisfy { $0["pid"] == nil }, "pid stays local")
+        let line = boardLine(["proto": 1, "type": "snapshot", "rows": payload])
+        guard case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "studio") else { expect(false, "snapshot"); return }
+        expectEq(rows.map { $0.remoteHasProcess }, [true, false])
+        expect(rows.allSatisfy { $0.pid == nil }, "no pid on a remote row")
+        // An older peer sends no hasProcess: unknown, not "finished".
+        let old = "{\"proto\":1,\"type\":\"snapshot\",\"rows\":[{\"sessionId\":\"c3\",\"status\":\"idle\",\"isBackground\":true}]}"
+        if case .snapshot(_, _, let rows)? = parseBoardLine(old, via: "studio") {
+            expectNil(rows.first?.remoteHasProcess, "absent key = unknown")
+        } else { expect(false, "snapshot expected") }
+    }
+
+    test("partitionRecords / parkedChip: remote background rows go by hasProcess; rm stays local-only") {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func remote(_ id: String, has: Bool?) -> AgentRow {
+            var r = makeRow(sessionId: id, status: "idle", statusSince: now.addingTimeInterval(-60), isBackground: true)
+            r.remoteHost = "studio"
+            r.remoteHasProcess = has
+            return r
+        }
+        let liveWorker = remote("d1000000-live", has: true)
+        let finished = remote("d2000000-done", has: false)
+        let unknown = remote("d3000000-old", has: nil)
+        let p = partitionRecords([liveWorker, finished, unknown])
+        expectEq(p.records.map { $0.sessionId }, ["d2000000-done"], "a finished remote record folds into the archive lane")
+        expectEq(p.live.map { $0.sessionId }, ["d1000000-live", "d3000000-old"], "live + unknown (old peer) stay live")
+        expectNil(removableRecord(finished), "still never `claude rm`-ed from here")
+        expect(parkedChip(liveWorker, now: now) != nil, "a parked remote worker gets the chip")
+        expectNil(parkedChip(finished, now: now), "a finished record isn't parked")
+        expectNil(parkedChip(unknown, now: now), "unknown → no claim either way")
+        var withPid = remote("d4000000-x", has: false)
+        withPid.pid = 5
+        expectNil(parkedChip(withPid, now: now), "a remote row goes by hasProcess, never a pid")
+    }
+
+    test("relaySelfDecision: no local host id → undecided (nil), never 'not self'") {
+        expectNil(relaySelfDecision(remoteHostId: "h1", localHostId: nil), "can't tell without our own id")
+        expectNil(relaySelfDecision(remoteHostId: nil, localHostId: nil))
+        expectEq(relaySelfDecision(remoteHostId: "h1", localHostId: "h1"), true)
+        expectEq(relaySelfDecision(remoteHostId: "h2", localHostId: "h1"), false)
+        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: "h1"), false, "a host without an id isn't us")
+    }
+
+    test("relayCheckFresh: decided results last 10 min, an unreachable host is retried after 90 s") {
+        let at = Date(timeIntervalSince1970: 1000)
+        expect(relayCheckFresh(isSelf: false, at: at, now: at.addingTimeInterval(599)), "decided, fresh")
+        expect(!relayCheckFresh(isSelf: true, at: at, now: at.addingTimeInterval(601)), "decided, expired")
+        expect(relayCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(89)), "unreachable: negative-cached")
+        expect(!relayCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(91)), "unreachable: retried")
+    }
+
+    test("RelayControl: reconciles coalesce; shutdown refuses new work and hands back the children") {
+        let c = RelayControl()
+        expect(c.claimReconcile(), "first tick enqueues")
+        expect(!c.claimReconcile(), "a second tick while one is pending/running is dropped")
+        c.finishReconcile()
+        expect(c.claimReconcile(), "after it finishes, the next tick enqueues again")
+        c.finishReconcile()
+        let p = Process()
+        expect(c.adopt(p), "a child is tracked while running")
+        expect(!c.isShuttingDown, "not quitting yet")
+        let children = c.shutDown()
+        expect(children.count == 1 && children.first === p, "shutdown hands back every tracked child")
+        expect(c.isShuttingDown, "quitting")
+        expect(!c.claimReconcile(), "no reconcile after shutdown")
+        expect(!c.adopt(Process()), "a child started after shutdown must be killed by its starter")
+        c.release(p)
+        expect(c.shutDown().isEmpty, "released children are gone")
+    }
+
+    test("RemoteBoardStore: updateIfPresent never recreates a removed host; retain drops unwanted labels") {
+        let store = RemoteBoardStore()
+        store.update("a") { $0.note = "x" }
+        store.update("b") { $0.note = "y" }
+        store.update("self-label") { $0.note = "unreachable" }
+        store.remove("a")
+        store.updateIfPresent("a") { $0.connected = false }
+        expectNil(store.state(for: "a"), "a client's late write can't resurrect a stopped host")
+        store.updateIfPresent("b") { $0.connected = true }
+        expect(store.state(for: "b")?.connected == true, "present entries still update")
+        store.retain(Set(["b"]))
+        expectEq(Array(store.all().keys).sorted(), ["b"], "labels the relay doesn't want (self / gone) are dropped")
+    }
+
+    test("BoardClient: after its host is removed, the reader's late writes don't recreate it") {
+        let path = (testTmpDir as NSString).appendingPathComponent("d.sock")
+        let server = BoardServer(path: path, hostName: "remote-mac")
+        expect(server.start(), "server binds")
+        server.publish(rows: [makeRow(sessionId: "s7", status: "idle")], questions: [:])
+        let store = RemoteBoardStore()
+        let client = BoardClient(host: "gone", socketPath: path, store: store)
+        client.connect()
+        expect(waitUntil(3) { store.state(for: "gone")?.rows.isEmpty == false }, "snapshot stored")
+        store.remove("gone")
+        client.disconnect()
+        expect(waitUntil(3) { !client.isActive }, "reader exits")
+        server.publish(rows: [makeRow(sessionId: "s7", status: "working")], questions: [:])
+        usleep(200_000)
+        expectNil(store.state(for: "gone"), "the reader's exit (connected=false) doesn't resurrect it")
+        server.stop()
+    }
 }
