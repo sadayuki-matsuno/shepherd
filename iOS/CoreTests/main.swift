@@ -1,0 +1,266 @@
+import Foundation
+import Network
+
+// WhistleCore tests — run with iOS/test-core.sh (macOS swiftc, no Xcode).
+
+test("decodeBoardLine: the Mac encoder's snapshot (golden fixture from ./test.sh)") {
+    let lines = fixture("snapshot.ndjson").split(separator: "\n").map(String.init)
+    expectEq(lines.count, 2, "fixture present")
+    guard case .snapshot(let host, let at, let rows)? = decodeBoardLine(lines.first ?? "") else {
+        expect(false, "snapshot expected"); return
+    }
+    expectEq(host, "fixture-mac.local")
+    expectEq(at, 1_800_000_000)
+    expectEq(rows.map(\.sessionId), ["fixture-1111-2222", "fixture-3333-4444", "fixture-1111-2222/subagents/agent-a1"])
+    let r = rows[0]
+    expectEq(r.state, .blocked)
+    expectEq(r.label, "lighthouse")
+    expectEq(r.cwdName, "lighthouse")
+    expectEq(r.activity, "ビーコンの再試行を実装")
+    expectEq(r.question, "リトライ上限を 5 回にしますか？")
+    expectEq(r.prompt, "リトライ上限を 5 回にしますか？", "the question leads")
+    expectEq(r.lastMessage, "Shall I cap the retries?")
+    expectEq(r.model, "claude-opus-5-5")
+    expectEq(r.modelName, "Opus")
+    expectEq(r.branch, "main")
+    expectEq(r.backend, "rex")
+    expectEq(r.statusSince, 1_799_999_860)
+    expect(r.hasProcess == true, "hasProcess")
+    expect(r.canReceiveText, "a Rex pane takes text")
+    let bg = rows[1]
+    expectEq(bg.state, .working)
+    expect(bg.isBackground, "background worker")
+    expect(bg.canReceiveText, "a live background worker takes text (daemon reply)")
+    let sub = rows[2]
+    expect(sub.isSubagent, "subagent")
+    expect(!sub.canReceiveText, "a subagent card has no input")
+    expectEq(sessionsToShow(rows).map(\.sessionId), ["fixture-1111-2222", "fixture-3333-4444"], "subagent cards hidden")
+    if case .heartbeat(let at)? = decodeBoardLine(lines[1]) { expectEq(at, 1_800_000_030) } else { expect(false, "heartbeat") }
+}
+
+test("decodeBoardLine: result / error / peers lines, junk and future protos") {
+    let lines = fixture("results.ndjson").split(separator: "\n").map(String.init)
+    expectEq(lines.count, 4)
+    if case .result(let ok, let err)? = decodeBoardLine(lines[0]) { expect(ok && err == nil, "ok") } else { expect(false, "result") }
+    if case .result(let ok, let err)? = decodeBoardLine(lines[1]) {
+        expect(!ok, "refused"); expectEq(err, "EUNSUPPORTED")
+    } else { expect(false, "result") }
+    if case .error(let code)? = decodeBoardLine(lines[2]) { expectEq(code, "EPERM") } else { expect(false, "error") }
+    if case .peers(let peers)? = decodeBoardLine(lines[3]) {
+        expectEq(peers, [BoardPeer(host: "studio", hostName: "studio.local", addresses: ["100.70.1.2"], port: 47619, connected: true)])
+    } else { expect(false, "peers") }
+    expect(decodeBoardLine("garbage") == nil, "junk")
+    expect(decodeBoardLine(#"{"proto":2,"type":"heartbeat","at":1}"#) == nil, "a future proto isn't guessed at")
+    let partial = #"{"proto":1,"type":"snapshot","rows":[{"status":"idle"},{"sessionId":"ok","status":"idle"},7]}"#
+    if case .snapshot(_, _, let rows)? = decodeBoardLine(partial) {
+        expectEq(rows.map(\.sessionId), ["ok"], "malformed rows skipped")
+        expectEq(rows.first?.label, "ok", "label falls back")
+    } else { expect(false, "snapshot") }
+}
+
+test("BoardRow: state, prompt fallbacks, read-aloud source") {
+    func row(_ o: [String: Any]) -> BoardRow? {
+        var base: [String: Any] = ["sessionId": "s", "status": "idle"]
+        base.merge(o) { $1 }
+        return boardRow(base)
+    }
+    expectEq(row(["status": "working"])?.state, .working)
+    expectEq(row(["status": "error"])?.state, .error)
+    expectEq(row(["status": "unknown"])?.state, .idle)
+    let blocked = row(["status": "blocked", "needs": "pick one", "lastMessage": "Which?", "question": "  "])
+    expectEq(blocked?.prompt, "pick one", "a blank question doesn't shadow needs")
+    expectEq(blocked?.readAloudSource, "pick one", "blocked: read the question")
+    let idle = row(["lastMessage": "Done. All tests pass.", "activity": "Fix tests"])
+    expectEq(idle?.prompt, nil, "only a blocked row has a prompt")
+    expectEq(idle?.readAloudSource, "Done. All tests pass.", "otherwise the last message")
+    expectEq(row(["activity": "Fix tests"])?.readAloudSource, "Fix tests")
+    expect(row(["backend": "vscode"])?.canReceiveText == false, "VS Code: no injection path")
+    expect(row(["backend": "zellij"])?.canReceiveText == true, "zellij: the Mac decides")
+    expect(row(["isBackground": true, "hasProcess": false])?.canReceiveText == false, "a finished record")
+    expectEq(row(["cwd": "/Users/me/src/shepherd"])?.cwdName, "shepherd")
+}
+
+test("LineBuffer: NDJSON framing across chunk boundaries") {
+    var b = LineBuffer()
+    expectEq(b.append(Data("{\"a\":1}\n{\"b\"".utf8)), ["{\"a\":1}"])
+    expectEq(b.append(Data(":2}\n\n".utf8)), ["{\"b\":2}"], "blank lines dropped")
+    expectEq(b.append(Data("日本".utf8.prefix(4))), [], "a split UTF-8 sequence waits")
+    expectEq(b.append(Data("日本\n".utf8.dropFirst(4))), ["日本"])
+    var small = LineBuffer(limit: 8)
+    _ = small.append(Data("0123456789".utf8))
+    expect(small.overflowed, "a runaway line is not our protocol")
+}
+
+test("request lines: subscribe / peers / send") {
+    expectEq(boardRequestLine(op: "subscribe"), "{\"op\":\"subscribe\",\"proto\":1}\n")
+    let send = sendRequestLine(id: "s1", text: "テストを実行して")
+    expect(send.hasSuffix("\n") && send.filter { $0 == "\n" }.count == 1, "one line")
+    let obj = (try? JSONSerialization.jsonObject(with: Data(send.utf8))) as? [String: Any]
+    expectEq(obj?["op"] as? String, "send")
+    expectEq(obj?["id"] as? String, "s1")
+    expectEq(obj?["text"] as? String, "テストを実行して")
+    expectEq(obj?["proto"] as? Int, 1)
+    expect(sendRequestLine(id: "s", text: "a\nb").filter { $0 == "\n" }.count == 1, "a newline in the text is escaped")
+    expect(sendErrorDescription("EUNSUPPORTED").contains("VS Code"), "readable reason")
+    expect(!sendErrorDescription("EWHATEVER").isEmpty, "unknown code still says something")
+}
+
+test("parseHostList: names, IPs, ports, IPv6, dedupe, invalid entries") {
+    let p = parseHostList("studio.tail1234.ts.net\n100.70.1.2:5000, mini\n[fd7a:115c:a1e0::2]:47620\nfd7a:115c:a1e0::3\n\nstudio.tail1234.ts.net\nbad_host!\nx:0\nhttp://x", defaultPort: 47619)
+    expectEq(p.hosts, [HostEndpoint(host: "studio.tail1234.ts.net", port: 47619), HostEndpoint(host: "100.70.1.2", port: 5000),
+                       HostEndpoint(host: "mini", port: 47619), HostEndpoint(host: "fd7a:115c:a1e0::2", port: 47620),
+                       HostEndpoint(host: "fd7a:115c:a1e0::3", port: 47619)])
+    expectEq(p.invalid, ["bad_host!", "x:0", "http://x"])
+    expectEq(HostEndpoint(host: "fd7a::1", port: 1).display, "[fd7a::1]:1")
+    expectEq(HostEndpoint(host: "mini", port: 47619).display, "mini")
+}
+
+test("boardTargets: configured hosts, then discovered peers not already configured") {
+    let configured = [HostEndpoint(host: "studio.ts.net", port: 47619), HostEndpoint(host: "100.70.1.9", port: 47619)]
+    let peers = [BoardPeer(host: "air", hostName: "air.local", addresses: ["100.70.1.5"], port: 47619, connected: true),
+                 BoardPeer(host: "mini", hostName: nil, addresses: ["100.70.1.9", "fd7a::9"], port: 47619, connected: false),
+                 BoardPeer(host: "studio", hostName: "studio.local", addresses: ["100.70.1.7"], port: 47619, connected: true)]
+    let t = boardTargets(configured: configured, peers: peers, knownHostNames: ["studio.local"])
+    expectEq(t.map(\.key), ["studio.ts.net", "100.70.1.9", "peer:air"],
+             "mini is configured by address; studio is already connected under another name")
+    expectEq(t.last?.addresses, ["100.70.1.5"])
+    expectEq(t.last?.title, "air")
+}
+
+test("ConnectionMachine: connect, hear, drop, back off, stale, address rotation") {
+    var m = ConnectionMachine(addressCount: 2)
+    let t0 = Date(timeIntervalSince1970: 1000)
+    expect(m.shouldConnect(now: t0), "idle → connect")
+    m.connecting(now: t0)
+    expect(!m.shouldConnect(now: t0), "one attempt at a time")
+    expectEq(m.addressIndex, 0)
+    let d1 = m.ended(now: t0.addingTimeInterval(1))
+    expectEq(d1, 2, "first failure waits 2 s")
+    expectEq(m.addressIndex, 1, "an attempt that heard nothing moves to the next address")
+    expect(!m.shouldConnect(now: t0.addingTimeInterval(2)), "still waiting")
+    expect(m.shouldConnect(now: t0.addingTimeInterval(3.1)), "wait over")
+    m.connecting(now: t0.addingTimeInterval(4))
+    expectEq(m.ended(now: t0.addingTimeInterval(5)), 4, "doubling")
+    expectEq(m.addressIndex, 0, "wraps")
+    for i in 0..<10 { m.connecting(now: t0); _ = m.ended(now: t0.addingTimeInterval(Double(i))) }
+    m.connecting(now: t0)
+    expectEq(m.ended(now: t0.addingTimeInterval(1)), 60, "capped at a minute")
+    // A healthy subscription
+    let t1 = Date(timeIntervalSince1970: 5000)
+    m.connecting(now: t1)
+    m.heard(now: t1.addingTimeInterval(1))
+    expect(m.isLive, "live after the first line")
+    expect(!m.isStale(now: t1.addingTimeInterval(80)), "fresh")
+    expect(m.isStale(now: t1.addingTimeInterval(92)), "stale after 90 s of silence")
+    expect(m.shouldDrop(now: t1.addingTimeInterval(92)), "a live but silent link is dropped to reconnect")
+    let addr = m.addressIndex
+    expectEq(m.ended(now: t1.addingTimeInterval(120)), 2, "a run of a minute or more starts the count over")
+    expectEq(m.addressIndex, addr, "an address that worked is kept")
+    m.resume()
+    expect(m.shouldConnect(now: t1.addingTimeInterval(121)), "foregrounding skips the wait")
+}
+
+test("plainSpeechText: markdown, code, URLs, paths and tables out") {
+    let md = """
+    ## 結果
+
+    **テストが全部通りました**。修正は `Sources/BoardSocket.swift` です。
+
+    ```swift
+    let x = 1
+    ```
+
+    - 詳細は https://github.com/o/r/pull/41 を参照
+    - [PR](https://example.com/pr) も見てください
+    | a | b |
+    |---|---|
+    | 1 | 2 |
+    パスは /Users/me/src/shepherd/Sources/main.swift です。
+    """
+    let s = plainSpeechText(md)
+    expect(!s.contains("```") && !s.contains("let x"), "code block dropped: \(s)")
+    expect(s.contains("コードは省略"), "and said so: \(s)")
+    expect(!s.contains("**") && !s.contains("##") && !s.contains("`"), "markdown markers: \(s)")
+    expect(!s.contains("https://"), "URL dropped: \(s)")
+    expect(s.contains("リンク"), "URL named: \(s)")
+    expect(s.contains("PR も見てください"), "link text kept: \(s)")
+    expect(!s.contains("|"), "table dropped: \(s)")
+    expect(s.contains("表は省略"), "table named: \(s)")
+    expect(s.contains("main.swift") && !s.contains("/Users/me"), "a path is read as its file name: \(s)")
+    expect(s.contains("BoardSocket.swift"), "inline code kept as words: \(s)")
+    expect(!s.contains("\n"), "one flowing text")
+}
+
+test("truncateAtSentence: cut at a sentence end within the limit") {
+    expectEq(truncateAtSentence("短い文。", maxChars: 10), "短い文。")
+    expectEq(truncateAtSentence("一文目です。二文目です。三文目です。", maxChars: 13), "一文目です。二文目です。")
+    expectEq(truncateAtSentence("Version 5.5 is out. Next one soon. More text here.", maxChars: 40),
+             "Version 5.5 is out. Next one soon.", "a decimal point is not a sentence end")
+    expectEq(truncateAtSentence("句点のない長い長い長い文章", maxChars: 6), "句点のない長…")
+    expectEq(speechFallback(String(repeating: "あいう。", count: 200)).count <= speechFallbackLimit, true)
+}
+
+test("WhistlePrompts: prompt assembly and model-output guards") {
+    let p = WhistlePrompts.readAloudPrompt(label: "lighthouse", state: .blocked, text: "Cap the retries at 5?")
+    expect(p.contains("lighthouse") && p.contains("Cap the retries at 5?"), "label and text in the prompt")
+    expect(p.contains("質問"), "a blocked session's text is framed as a question")
+    let long = String(repeating: "x", count: 10_000)
+    expect(WhistlePrompts.readAloudPrompt(label: "l", state: .idle, text: long).count < WhistlePrompts.inputLimit + 500,
+           "the input is clipped to fit the on-device context")
+    let c = WhistlePrompts.cleanupPrompt(transcript: "えーと テスト を 実行 して", label: "lighthouse", context: "Cap the retries?")
+    expect(c.contains("えーと テスト を 実行 して") && c.contains("Cap the retries?"), "transcript and context")
+    expect(!WhistlePrompts.readAloudInstructions.isEmpty && !WhistlePrompts.cleanupInstructions.isEmpty, "instructions")
+    expectEq(cleanModelOutput("「テストを実行してください。」\n"), "テストを実行してください。", "quotes stripped")
+    expectEq(cleanModelOutput("```\nテスト\n```"), "テスト", "fence stripped")
+    expectEq(acceptCleanup(raw: "えーとテスト実行して", cleaned: "テストを実行して。"), "テストを実行して。")
+    expectEq(acceptCleanup(raw: "テスト", cleaned: "  "), nil, "empty → keep the raw text")
+    expectEq(acceptCleanup(raw: "テスト", cleaned: String(repeating: "長", count: 200)), nil, "a runaway rewrite is refused")
+}
+
+test("BoardLink.request: one line out, the first line back, over real TCP (loopback NWListener)") {
+    let queue = DispatchQueue(label: "test.listener")
+    guard let listener = try? NWListener(using: .tcp, on: .any) else { expect(false, "listener"); return }
+    var received = ""
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+    listener.newConnectionHandler = { c in
+        c.start(queue: queue)
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+            received = String(decoding: data ?? Data(), as: UTF8.self)
+            let reply = #"{"ok":true,"proto":1,"type":"result"}"# + "\n"
+            c.send(content: Data(reply.utf8), completion: .contentProcessed { _ in c.cancel() })
+        }
+    }
+    listener.start(queue: queue)
+    expect(ready.wait(timeout: .now() + 5) == .success, "listening")
+    let port = listener.port?.rawValue ?? 0
+    let done = DispatchSemaphore(value: 0)
+    var answer: String?
+    Task {
+        answer = try? await BoardLink.request(sendRequestLine(id: "s1", text: "テスト"), host: "127.0.0.1", port: port)
+        done.signal()
+    }
+    expect(done.wait(timeout: .now() + 15) == .success, "answered in time")
+    if case .result(let ok, _)? = answer.flatMap(decodeBoardLine) { expect(ok, "ok result") } else { expect(false, "result line: \(answer ?? "nil")") }
+    expect(received.contains("\"op\":\"send\"") && received.hasSuffix("\n"), "the request line arrived: \(received)")
+    listener.cancel()
+
+    // Nobody listening: an error, not a hang.
+    let refused = DispatchSemaphore(value: 0)
+    var failure: BoardLinkError?
+    Task {
+        do { _ = try await BoardLink.request(boardRequestLine(op: "peers"), host: "127.0.0.1", port: port, timeout: 8) }
+        catch { failure = error as? BoardLinkError }
+        refused.signal()
+    }
+    expect(refused.wait(timeout: .now() + 15) == .success, "gave up in time")
+    expect(failure != nil, "connection refused → BoardLinkError")
+}
+
+if testFailures == 0 {
+    print("OK — \(testAssertions) assertions passed")
+    exit(0)
+} else {
+    print("FAILED — \(testFailures) of \(testAssertions) assertions failed")
+    exit(1)
+}
