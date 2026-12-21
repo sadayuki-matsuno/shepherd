@@ -178,36 +178,42 @@
       <li><strong>鮮度</strong> — 一覧は開いていても畳んでいても数分おきに更新され、バーに取得時刻と ↻（即時再取得）が出ます。取得に失敗してもセクションは空にならず、直前の一覧を保ったまま失敗を表示します。</li>
     </ul>
 
-    <h2 id="remote" lang="en">Other Macs (via Rex)</h2>
-    <h2 lang="ja">別の Mac（Rex 経由）</h2>
+    <h2 id="remote" lang="en">Other Macs (Rex + Tailscale)</h2>
+    <h2 lang="ja">別の Mac（Rex＋Tailscale）</h2>
     <p lang="en">
       If you use Rex to reach other Macs, their Claude Code
       sessions show up here too. Every host in <code>rex hosts</code> is watched automatically; each one
       gets its own folding section under the local board — <span class="chip-demo">⌄ ma2no-mac-studio — 3</span> —
       with that Mac's sessions in the same repo columns and cards you already know. Nothing to configure,
-      but Shepherd has to be running on the other Mac too: each Shepherd serves its own board on a
-      private socket (<code>~/Library/Application Support/Shepherd/board.sock</code>), and this Mac reaches
-      it through a <code>rex forward</code> kept in a session named <code>shepherd-relay</code> on that host.
+      but Shepherd has to be running on the other Mac too, and both Macs must be on the same Tailscale
+      tailnet, signed in as the same Tailscale user, with the Tailscale CLI available. Each Shepherd serves
+      its own board read-only on TCP port <code>47619</code>, bound to its Tailscale addresses only, and this
+      Mac connects to the host's MagicDNS name (taken from its Rex endpoint). There are no secrets to set
+      up: every incoming connection is checked with <code>tailscale whois</code>, and only devices of the
+      same Tailscale user are admitted (tagged devices are refused). If the macOS firewall is on, it asks
+      once to allow incoming connections for Shepherd.
     </p>
     <p lang="ja">
       Rex で別の Mac に繋いでいるなら、その Mac の Claude Code
       セッションもここに出ます。<code>rex hosts</code> に登録されたホストはすべて自動で監視され、ローカルの
       盤面の下にホストごとの折りたたみセクション — <span class="chip-demo">⌄ ma2no-mac-studio — 3</span> — が
       できます。中身は見慣れたリポジトリ列とカードそのままです。設定は不要ですが、相手の Mac でも Shepherd が
-      動いている必要があります: 各 Shepherd は自分の盤面を専用のソケット
-      （<code>~/Library/Application Support/Shepherd/board.sock</code>）で公開し、この Mac はそれを
-      <code>rex forward</code> で取りに行きます（トンネルは相手ホストの <code>shepherd-relay</code> という
-      セッションに置かれます）。
+      動いていて、両方の Mac が同じ Tailscale の tailnet に同じ Tailscale ユーザーでログインし、Tailscale の
+      CLI が使える必要があります。各 Shepherd は自分の盤面を TCP ポート <code>47619</code> で読み取り専用で
+      公開し（待ち受けるのは自分の Tailscale アドレスだけ）、この Mac は相手の MagicDNS 名（Rex の
+      エンドポイントから取得）に接続します。秘密鍵などの設定は不要です: 受けた接続はすべて
+      <code>tailscale whois</code> で確認し、同じ Tailscale ユーザーのデバイスだけを受け付けます（タグ付きの
+      デバイスは拒否）。macOS のファイアウォールが有効なら、受信接続の許可を1回だけ聞かれます。
     </p>
     <ul lang="en">
       <li><strong>What you can do</strong> — read the card, click it (focuses the pane on that Mac with <code>rex focus</code> and brings Rex to the front here), and answer a blocked session (Reply sends it with <code>rex send</code>). Only sessions in a Rex pane on that Mac can be opened or answered; others are display-only. Stop, close, capture-and-send, remote-control and file drops need the session's own process and screen, so remote cards don't offer them.</li>
       <li><strong>Freshness</strong> — changes are pushed the moment the other Mac's board changes. If nothing at all arrives for 90 seconds (the Mac is asleep, or the link dropped) the host's cards dim and the bar shows when it was last heard from; Shepherd reconnects on its own.</li>
-      <li><strong>Attention</strong> — a session on another Mac waiting for input counts in the menu-bar badge like a local one (while that host is current).</li>
+      <li><strong>Attention</strong> — a session on another Mac waiting for input counts in the menu-bar badge and in the header's needs-input / working pills like a local one (while that host is current); its card previews the actual question. Notifications, sleep prevention and the Stream Deck stay about this Mac's sessions.</li>
     </ul>
     <ul lang="ja">
       <li><strong>できること</strong> — カードを読む、クリックする（その Mac のペインに <code>rex focus</code> でフォーカスし、この Mac の Rex を前面に出す）、応答待ちのセッションに回答する（回答は <code>rex send</code> で届きます）。開いたり回答したりできるのは、その Mac の Rex のペインで動くセッションだけで、それ以外は表示のみです。停止・終了・撮影して送る・遠隔操作・ファイルのドロップはセッション自身のプロセスや画面が必要なため、別の Mac のカードには出ません。</li>
       <li><strong>鮮度</strong> — 相手の盤面が変わると即座に届きます。90秒間なにも届かない（相手がスリープ中・回線が切れた）とそのホストのカードが減光し、バーに最終受信時刻が出ます。再接続は自動です。</li>
-      <li><strong>通知</strong> — 別の Mac で応答待ちのセッションも、ローカルと同じくメニューバーアイコンのバッジに数えられます（そのホストの情報が新しい間）。</li>
+      <li><strong>注目</strong> — 別の Mac で応答待ちのセッションも、ローカルと同じくメニューバーアイコンのバッジとヘッダーの「応答待ち / 作業中」ピルに数えられ（そのホストの情報が新しい間）、カードには実際の質問が出ます。通知・スリープ防止・Stream Deck はこの Mac のセッションだけが対象です。</li>
     </ul>
 
     <h2 lang="en">Card anatomy</h2>
