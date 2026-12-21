@@ -19,6 +19,17 @@ extension AppDelegate {
         let host = gethostname(&name, name.count) == 0 ? String(cString: name) : "unknown"
         let server = BoardServer(path: (shepherdSupportDir as NSString).appendingPathComponent("board.sock"),
                                  hostName: host)
+        // The write op (whistle, stage 3): the same delivery as the HUD's reply — the daemon's
+        // `reply` for a background worker, deliverText (zellij / Rex) otherwise. Runs on the
+        // server's send queue; the board then refreshes so the phone sees the state flip.
+        server.sender = { [weak self] row, route, text in
+            guard let self else { return false }
+            let ok = route == .daemon ? daemonReply(short: shortSessionId(row.sessionId), text: text)
+                                      : self.deliverText(text, to: row)
+            DispatchQueue.main.async { self.refresh() }
+            return ok
+        }
+        server.peers = { boardPeersPayload(RemoteBoardStore.shared.all()) }
         if !server.start() {
             FileHandle.standardError.write("board: couldn't serve \(server.path)\n".data(using: .utf8)!)
         }

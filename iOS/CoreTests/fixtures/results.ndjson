@@ -1,0 +1,4 @@
+{"ok":true,"proto":1,"type":"result"}
+{"error":"EUNSUPPORTED","ok":false,"proto":1,"type":"result"}
+{"error":"EPERM","proto":1,"type":"error"}
+{"peers":[{"addresses":["100.70.1.2"],"connected":true,"host":"studio","hostName":"studio.local","port":47619}],"proto":1,"type":"peers"}
