@@ -109,12 +109,16 @@ final class RexRelay {
     // Called from the 30 s fallback timer (and at launch). All work on the relay queue.
     func tick() { queue.async { self.reconcile() } }
 
-    // App quit: stop every forward (SIGTERM — rex closes its blocks) and wait briefly.
+    // App quit: stop every forward (SIGTERM — rex closes its blocks) and wait briefly — bounded, so
+    // a forward that ignores the signal can't hang the quit (it is an orphan the next launch kills).
     func stopAll() {
         queue.sync {
             shuttingDown = true
             for (_, f) in forwards { f.client.disconnect(); f.process?.terminate() }
-            for (_, f) in forwards { f.process?.waitUntilExit() }
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline, forwards.values.contains(where: { $0.process?.isRunning == true }) {
+                usleep(50_000)
+            }
             forwards = [:]
         }
     }
