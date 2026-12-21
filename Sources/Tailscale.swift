@@ -6,9 +6,11 @@ import Foundation
 // boardTCPPort, bound to this node's Tailscale addresses only (never a wildcard). There is no
 // secret to share or rotate — every accepted connection is identified with
 // `tailscale whois --json <peer ip:port>` and kept only when the peer is a node of the SAME
-// tailnet user as this one (`tailscale status --json` → Self.UserID). Tagged nodes are refused
-// on either side: their user is the shared "tagged-devices" user, which says nothing about who
-// is on the other end. Fail closed throughout: no CLI, Tailscale not running, anything
+// tailnet user as this one (`tailscale status --json` → Self.UserID) and is NOT this node itself
+// (another local macOS user can dial our own 100.x address and would pass whois as us — see
+// tailscaleBoardPeerAllowed). Tagged nodes are refused on either side: their user is the shared
+// "tagged-devices" user, which says nothing about who is on the other end. At most a few
+// authorizations (whois subprocesses) run at once; extra connections are closed. Fail closed throughout: no CLI, Tailscale not running, anything
 // unparseable → no listener, or the connection is dropped. The endpoint is read-only: the
 // protocol only has list / subscribe (parseBoardRequest).
 //
@@ -43,10 +45,10 @@ private func jsonInt64(_ v: Any?) -> Int64? {
     return n.int64Value
 }
 
-// `tailscale status --json` → this node's user and Tailscale addresses. nil (= don't listen)
-// unless the backend is Running, Self has a numeric UserID, Self is untagged, and at least one
-// address is a Tailscale one.
-func parseTailscaleStatus(_ out: String) -> (userId: Int64, ips: [String])? {
+// `tailscale status --json` → this node's user, Tailscale addresses and StableID (Self.ID — the
+// authorizer refuses a peer that is this node). nil (= don't listen) unless the backend is Running,
+// Self has a numeric UserID, Self is untagged, and at least one address is a Tailscale one.
+func parseTailscaleStatus(_ out: String) -> (userId: Int64, ips: [String], nodeId: String?)? {
     guard let d = out.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           obj["BackendState"] as? String == "Running",
@@ -54,22 +56,71 @@ func parseTailscaleStatus(_ out: String) -> (userId: Int64, ips: [String])? {
           let user = jsonInt64(me["UserID"]),
           (me["Tags"] as? [Any] ?? []).isEmpty else { return nil }
     let ips = (me["TailscaleIPs"] as? [String] ?? []).filter(isTailscaleIP)
-    return ips.isEmpty ? nil : (user, ips)
+    return ips.isEmpty ? nil : (user, ips, me["ID"] as? String)
 }
 
-// `tailscale whois --json <ip:port>` → the peer node's user, and whether the node is tagged.
-func parseTailscaleWhois(_ out: String) -> (userId: Int64, tagged: Bool)? {
+// `tailscale whois --json <ip:port>` → the peer node's user, whether it is tagged, its StableID and
+// its addresses (Node.Addresses, prefix length stripped).
+struct TailscaleWhoisPeer {
+    let userId: Int64
+    let tagged: Bool
+    let nodeId: String?
+    let addresses: [String]
+}
+
+func parseTailscaleWhois(_ out: String) -> TailscaleWhoisPeer? {
     guard let d = out.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           let profile = obj["UserProfile"] as? [String: Any],
           let user = jsonInt64(profile["ID"]) else { return nil }
     let node = obj["Node"] as? [String: Any] ?? [:]
-    return (user, !(node["Tags"] as? [Any] ?? []).isEmpty)
+    let addrs = (node["Addresses"] as? [Any] ?? []).compactMap { ($0 as? String)?.split(separator: "/").first.map(String.init) }
+    return TailscaleWhoisPeer(userId: user, tagged: !(node["Tags"] as? [Any] ?? []).isEmpty,
+                              nodeId: node["StableID"] as? String, addresses: addrs)
 }
 
-func tailscalePeerAllowed(_ peer: (userId: Int64, tagged: Bool)?, selfUser: Int64?) -> Bool {
+func tailscalePeerAllowed(_ peer: TailscaleWhoisPeer?, selfUser: Int64?) -> Bool {
     guard let peer, let selfUser else { return false }
     return !peer.tagged && peer.userId == selfUser
+}
+
+// The board's TCP authorizer: the same-user rule above, and never this node itself. Any local
+// process can dial this Mac's own 100.x address — including another macOS user's — and whois
+// resolves that to our node and our user, so it would pass while skipping the uid check that
+// guards board.sock. Local viewers use board.sock; nothing legitimate loops back over TCP.
+// Refused when the peer address is one of ours, whois names our node (StableID) or a node holding
+// one of our addresses, or our own StableID is unknown (fail closed).
+func tailscaleBoardPeerAllowed(_ peer: TailscaleWhoisPeer?, peerIP: String, selfUser: Int64?,
+                               selfIPs: [String], selfNodeId: String?) -> Bool {
+    guard let peer, let selfNodeId, tailscalePeerAllowed(peer, selfUser: selfUser),
+          peer.nodeId != selfNodeId else { return false }
+    // Compare addresses as bytes, not text (IPv6 has many spellings).
+    func bytes(_ s: String) -> [UInt8]? {
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, s, &v4) == 1 { return withUnsafeBytes(of: &v4) { Array($0) } }
+        if inet_pton(AF_INET6, s, &v6) == 1 { return withUnsafeBytes(of: &v6) { Array($0) } }
+        return nil
+    }
+    let mine = Set(selfIPs.compactMap(bytes))
+    return !([peerIP] + peer.addresses).compactMap(bytes).contains(where: mine.contains)
+}
+
+// One tick of the listener: which wanted addresses to bind, and whether the live listeners must be
+// closed first (one of them is no longer wanted). An address that failed to bind last time is
+// simply still missing, so it is retried here without dropping the listeners that work.
+struct BoardListenPlan: Equatable {
+    let restart: Bool
+    let bind: [String]
+}
+
+func boardListenPlan(want: [String], listening: [String]) -> BoardListenPlan {
+    let restart = !Set(listening).isSubset(of: Set(want))
+    return BoardListenPlan(restart: restart, bind: restart ? want : want.filter { !listening.contains($0) })
+}
+
+// What board-endpoint.json advertises: the bound addresses only, in the wanted (dial) order.
+func boardPublishedAddresses(want: [String], bound: [String]) -> [String] {
+    want.filter(bound.contains)
 }
 
 // MARK: board-endpoint.json — where this Mac's board can be dialed
@@ -142,50 +193,60 @@ func boardEndpointUserMismatch(_ ep: BoardEndpoint, selfUser: Int64?) -> Bool {
 }
 
 // Keeps BoardServer's TCP listener in step with Tailscale: on every tick (launch + the 30 s
-// fallback timer, off the main thread) it reads `tailscale status`, (re)binds when the address
-// set changes or nothing is bound yet, and closes the listener when Tailscale stops. Whenever a
-// listener is up it keeps board-endpoint.json in step (rewritten if the addresses or our user
-// change, or the file went missing; removed when the listener stops). It is also the server's
-// authorizer for each accepted connection.
+// fallback timer, off the main thread) it reads `tailscale status`, binds the wanted addresses that
+// aren't bound yet (boardListenPlan — a failed address is retried on the next tick), closes and
+// rebinds everything when a bound address goes away, and closes the listener when Tailscale stops.
+// Whenever a listener is up it keeps board-endpoint.json in step with the addresses ACTUALLY bound
+// (rewritten if they or our user change, or the file went missing; removed when nothing is bound).
+// It is also the server's authorizer for each accepted connection.
 final class TailscaleBoardEndpoint {
     let server: BoardServer
     private let queue = DispatchQueue(label: "shepherd.tailscale.endpoint")
-    private var listening: [String] = []   // queue-only: the addresses a listener is bound for
-    private var published: Int64?          // queue-only: the user id board-endpoint.json was last written with
+    private var listening: [String] = []          // queue-only: the addresses a listener is bound on
+    private var published: (userId: Int64, addresses: [String])?   // queue-only: what board-endpoint.json says
     private let lock = NSLock()
-    private var selfUser: Int64?           // read by the authorizer on accept threads
+    private var selfInfo: (userId: Int64, ips: [String], nodeId: String?)?   // read by the authorizer on accept threads
 
     init(server: BoardServer) { self.server = server }
 
     // Our own Tailscale user as of the last tick (nil = Tailscale not running / unknown).
-    var selfUserId: Int64? { lock.lock(); defer { lock.unlock() }; return selfUser }
+    var selfUserId: Int64? { lock.lock(); defer { lock.unlock() }; return selfInfo?.userId }
 
     func tick() {
         queue.async { [self] in
             let me = tailscaleBin.flatMap { runCommand([$0, "status", "--json"], timeout: 5) }.flatMap(parseTailscaleStatus)
-            lock.lock(); selfUser = me?.userId; lock.unlock()
+            lock.lock(); selfInfo = me; lock.unlock()
             let want = me?.ips ?? []
-            guard want != listening || (me.map { $0.userId != published } ?? false)
-                    || (!listening.isEmpty && !FileManager.default.fileExists(atPath: boardEndpointPath)) else { return }
-            if want != listening {
-                server.stopTCP()
+            let plan = boardListenPlan(want: want, listening: listening)
+            if plan.restart {
+                server.stopTCP()   // returns once the listening fds are closed — the rebind below can't hit EADDRINUSE
                 listening = []
-                removeBoardEndpointFile(at: boardEndpointPath)
-                published = nil
-                guard !want.isEmpty else { return }
-                guard server.startTCP(addresses: want, port: boardTCPPort, authorize: { [weak self] ip, port in
+            }
+            if !plan.bind.isEmpty {
+                let bound = server.startTCP(addresses: plan.bind, port: boardTCPPort, authorize: { [weak self] ip, port in
                     self?.authorize(ip: ip, port: port) ?? false
-                }) != nil else {
-                    FileHandle.standardError.write("board: couldn't listen on \(want.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
-                    return
+                })?.addresses ?? []
+                listening = boardPublishedAddresses(want: want, bound: listening + bound)
+                if !bound.isEmpty {
+                    FileHandle.standardError.write("board: serving on \(bound.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
                 }
-                listening = want
-                FileHandle.standardError.write("board: serving on \(want.joined(separator: ", ")) port \(boardTCPPort)\n".data(using: .utf8)!)
+                let failed = plan.bind.filter { !bound.contains($0) }
+                if !failed.isEmpty {
+                    FileHandle.standardError.write("board: couldn't listen on \(failed.joined(separator: ", ")) port \(boardTCPPort) — retrying next tick\n".data(using: .utf8)!)
+                }
             }
             // Tell the other Macs where to dial (they can't derive it — see board-endpoint.json above).
-            guard let me else { return }
+            guard let me, !listening.isEmpty else {
+                if published != nil || FileManager.default.fileExists(atPath: boardEndpointPath) {
+                    removeBoardEndpointFile(at: boardEndpointPath)
+                    published = nil
+                }
+                return
+            }
+            guard published?.userId != me.userId || published?.addresses != listening
+                    || !FileManager.default.fileExists(atPath: boardEndpointPath) else { return }
             if writeBoardEndpointFile(boardEndpointJSON(port: boardTCPPort, addresses: listening, userId: me.userId), to: boardEndpointPath) {
-                published = me.userId
+                published = (me.userId, listening)
             } else {
                 FileHandle.standardError.write("board: couldn't write \(boardEndpointPath)\n".data(using: .utf8)!)
             }
@@ -197,15 +258,15 @@ final class TailscaleBoardEndpoint {
         removeBoardEndpointFile(at: boardEndpointPath)
     }
 
-    // Called on a background thread for every accepted TCP connection, before anything is read.
+    // Called on a background thread for every accepted TCP connection, before anything is read
+    // (BoardServer caps how many run at once).
     private func authorize(ip: String, port: UInt16) -> Bool {
-        lock.lock(); let me = selfUser; lock.unlock()
-        guard let bin = tailscaleBin, me != nil else { return false }
+        lock.lock(); let me = selfInfo; lock.unlock()
+        guard let bin = tailscaleBin, let me else { return false }
         let target = ip.contains(":") ? "[\(ip)]:\(port)" : "\(ip):\(port)"
         let peer = runCommand([bin, "whois", "--json", target], timeout: 3).flatMap(parseTailscaleWhois)
-        let ok = tailscalePeerAllowed(peer, selfUser: me)
-        if !ok { FileHandle.standardError.write("board: refused \(target) (not this tailnet user)\n".data(using: .utf8)!) }
+        let ok = tailscaleBoardPeerAllowed(peer, peerIP: ip, selfUser: me.userId, selfIPs: me.ips, selfNodeId: me.nodeId)
+        if !ok { FileHandle.standardError.write("board: refused \(target) (not another node of this tailnet user)\n".data(using: .utf8)!) }
         return ok
     }
 }
-

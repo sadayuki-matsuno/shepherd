@@ -402,7 +402,7 @@ func runBoardTests() {
 
     test("BoardClient: dials each address in turn until one answers") {
         let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("m.sock"), hostName: "remote-mac")
-        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true })?.port else {
             expect(false, "server binds"); return
         }
         server.publish(rows: [makeRow(sessionId: "m1", status: "idle")])
@@ -567,7 +567,7 @@ func runBoardTests() {
             lock.lock(); defer { lock.unlock() }
             asked.append("\(ip):\(port)")
             return allow
-        }) else { expect(false, "binds 127.0.0.1"); return }
+        })?.port else { expect(false, "binds 127.0.0.1"); return }
         server.publish(rows: [makeRow(sessionId: "t1", status: "working")])
         if let fd = connectTCP(port) {
             send(fd, "{\"proto\":1,\"op\":\"list\"}")
@@ -604,7 +604,7 @@ func runBoardTests() {
 
     test("BoardClient: subscribes over TCP, stores tagged rows, notices the drop") {
         let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("c.sock"), hostName: "remote-mac")
-        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true })?.port else {
             expect(false, "server binds"); return
         }
         server.publish(rows: [makeRow(sessionId: "s9", status: "idle")])
@@ -629,7 +629,7 @@ func runBoardTests() {
         let store = RemoteBoardStore()
         // A port nothing listens on (bound then closed).
         let probe = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("p.sock"), hostName: "m")
-        let port = probe.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) ?? 1
+        let port = probe.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true })?.port ?? 1
         probe.stop()
         let client = BoardClient(host: "gone", address: "127.0.0.1", port: port, store: store)
         let ended = NSLock()
@@ -741,7 +741,7 @@ func runBoardTests() {
 
     test("BoardClient: after its host is removed, the reader's late writes don't recreate it") {
         let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("d.sock"), hostName: "remote-mac")
-        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true })?.port else {
             expect(false, "server binds"); return
         }
         server.publish(rows: [makeRow(sessionId: "s7", status: "idle")])
@@ -755,6 +755,127 @@ func runBoardTests() {
         server.publish(rows: [makeRow(sessionId: "s7", status: "working")])
         usleep(200_000)
         expectNil(store.state(for: "gone"), "the reader's exit (connected=false) doesn't resurrect it")
+        server.stop()
+    }
+
+    test("parseTailscaleStatus / parseTailscaleWhois: the node identities used to spot a loopback to ourselves") {
+        let status = """
+        {"BackendState":"Running","Self":{"ID":"nSelf123","UserID":8421,"TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"]}}
+        """
+        expectEq(parseTailscaleStatus(status)?.nodeId, "nSelf123", "Self.ID is the node's StableID")
+        let whois = """
+        {"Node":{"ID":7,"StableID":"nPeer456","User":8421,"Addresses":["100.70.1.2/32","fd7a:115c:a1e0::2/128"]},
+         "UserProfile":{"ID":8421,"LoginName":"me@example.com"}}
+        """
+        let peer = parseTailscaleWhois(whois)
+        expectEq(peer?.nodeId, "nPeer456", "whois Node.StableID")
+        expectEq(peer?.addresses ?? [], ["100.70.1.2", "fd7a:115c:a1e0::2"], "prefix lengths are stripped")
+    }
+
+    test("tailscaleBoardPeerAllowed: our own node looping back over TCP is refused (another local user would pass whois)") {
+        let selfIPs = ["100.101.102.103", "fd7a:115c:a1e0::1"]
+        func whois(node: String, user: Int64 = 8421, addrs: [String] = ["100.70.1.2/32"]) -> String {
+            let a = addrs.map { "\"\($0)\"" }.joined(separator: ",")
+            return "{\"Node\":{\"ID\":7,\"StableID\":\"\(node)\",\"User\":\(user),\"Addresses\":[\(a)]},\"UserProfile\":{\"ID\":\(user)}}"
+        }
+        let other = parseTailscaleWhois(whois(node: "nPeer456"))
+        expect(tailscaleBoardPeerAllowed(other, peerIP: "100.70.1.2", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "another Mac of the same user → accepted")
+        expect(!tailscaleBoardPeerAllowed(other, peerIP: "100.101.102.103", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "the peer address is one of ours → refused")
+        expect(!tailscaleBoardPeerAllowed(other, peerIP: "FD7A:115C:A1E0:0::1", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "IPv6 compared as an address, not as text")
+        let selfNode = parseTailscaleWhois(whois(node: "nSelf123"))
+        expect(!tailscaleBoardPeerAllowed(selfNode, peerIP: "100.70.1.2", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "whois says the peer node is Self → refused")
+        let ownAddr = parseTailscaleWhois(whois(node: "nOdd", addrs: ["100.101.102.103/32"]))
+        expect(!tailscaleBoardPeerAllowed(ownAddr, peerIP: "100.70.1.2", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "whois names a node holding our own address → refused")
+        expect(!tailscaleBoardPeerAllowed(other, peerIP: "100.70.1.2", selfUser: 8421, selfIPs: selfIPs, selfNodeId: nil),
+               "our own node id unknown → fail closed")
+        expect(!tailscaleBoardPeerAllowed(parseTailscaleWhois(whois(node: "nPeer456", user: 9999)), peerIP: "100.70.1.2",
+                                          selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "the same-user rule still applies")
+        expect(!tailscaleBoardPeerAllowed(nil, peerIP: "100.70.1.2", selfUser: 8421, selfIPs: selfIPs, selfNodeId: "nSelf123"),
+               "whois failed → refused")
+    }
+
+    test("boardListenPlan: bind what isn't bound yet, restart only when a bound address is no longer wanted") {
+        let a = "100.64.0.1", b = "fd7a:115c:a1e0::1", c = "100.64.0.9"
+        expectEq(boardListenPlan(want: [a, b], listening: []), BoardListenPlan(restart: false, bind: [a, b]), "first tick")
+        expectEq(boardListenPlan(want: [a, b], listening: [a, b]), BoardListenPlan(restart: false, bind: []), "steady")
+        expectEq(boardListenPlan(want: [a, b], listening: [b, a]), BoardListenPlan(restart: false, bind: []), "order doesn't matter")
+        expectEq(boardListenPlan(want: [a, b], listening: [a]), BoardListenPlan(restart: false, bind: [b]),
+                 "an address that failed to bind is retried on the next tick, without dropping the live listener")
+        expectEq(boardListenPlan(want: [c, b], listening: [a, b]), BoardListenPlan(restart: true, bind: [c, b]),
+                 "a bound address went away → close everything and bind the new set")
+        expectEq(boardListenPlan(want: [], listening: [a]), BoardListenPlan(restart: true, bind: []), "Tailscale stopped")
+        expectEq(boardListenPlan(want: [], listening: []), BoardListenPlan(restart: false, bind: []), "nothing to do")
+    }
+
+    test("boardPublishedAddresses: only what is actually bound, in the wanted (dial) order") {
+        let a = "100.64.0.1", b = "fd7a:115c:a1e0::1"
+        expectEq(boardPublishedAddresses(want: [a, b], bound: [b]), [b], "a failed address is not advertised")
+        expectEq(boardPublishedAddresses(want: [a, b], bound: [b, a]), [a, b])
+        expectEq(boardPublishedAddresses(want: [b], bound: [a, b]), [b], "a no-longer-wanted address is not advertised")
+        expectEq(boardPublishedAddresses(want: [a, b], bound: []), [])
+    }
+
+    test("BoardServer.startTCP: returns the addresses it actually bound") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("b.sock"), hostName: "m")
+        let r = server.startTCP(addresses: ["127.0.0.1", "0.0.0.0", "junk"], port: 0, authorize: { _, _ in true })
+        expectEq(r?.addresses ?? [], ["127.0.0.1"], "the wildcard and the unparseable address were not bound")
+        server.stop()
+    }
+
+    test("BoardServer.stopTCP: the listener is closed by the time it returns, so the same address:port rebinds at once") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("r.sock"), hostName: "m")
+        guard let first = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+            expect(false, "server binds"); return
+        }
+        var rebound = 0
+        for _ in 0..<50 {
+            server.stopTCP()
+            if server.startTCP(addresses: ["127.0.0.1"], port: first.port, authorize: { _, _ in true })?.addresses == ["127.0.0.1"] {
+                rebound += 1
+            }
+        }
+        expectEq(rebound, 50, "every immediate rebind succeeded (no EADDRINUSE)")
+        server.stop()
+    }
+
+    test("BoardServer TCP: at most maxPendingAuth authorizations at once; extra connections are closed unanswered") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("a.sock"), hostName: "m", maxPendingAuth: 2)
+        let gate = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var calls = 0
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in
+            lock.lock(); calls += 1; lock.unlock()
+            gate.wait()
+            return true
+        })?.port else { expect(false, "server binds"); return }
+        server.publish(rows: [makeRow(sessionId: "q1", status: "idle")])
+        let held = [connectTCP(port), connectTCP(port)].compactMap { $0 }
+        expect(waitUntil(3) { lock.lock(); defer { lock.unlock() }; return calls == 2 }, "two authorizations in flight")
+        if let extra = connectTCP(port) {
+            let started = Date()
+            expectNil(readLine(extra), "over the cap: closed without an answer")
+            expect(Date().timeIntervalSince(started) < 2, "closed at once, not after a timeout")
+            close(extra)
+        } else { expect(false, "connect") }
+        lock.lock(); expectEq(calls, 2, "no whois was spawned for the extra connection"); lock.unlock()
+        gate.signal(); gate.signal()
+        for fd in held {
+            send(fd, "{\"proto\":1,\"op\":\"list\"}")
+            if case .snapshot? = parseBoardLine(readLine(fd) ?? "", via: "h") {} else { expect(false, "held connections are served") }
+            close(fd)
+        }
+        if let fd = connectTCP(port) {
+            gate.signal()
+            send(fd, "{\"proto\":1,\"op\":\"list\"}")
+            if case .snapshot? = parseBoardLine(readLine(fd) ?? "", via: "h") {} else { expect(false, "slots free up again") }
+            close(fd)
+        } else { expect(false, "connect") }
         server.stop()
     }
 }

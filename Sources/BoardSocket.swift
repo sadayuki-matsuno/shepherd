@@ -44,6 +44,13 @@ final class BoardServer {
     private let queue = DispatchQueue(label: "shepherd.board.server")
     private var listenSource: DispatchSourceRead?
     private var tcpSources: [DispatchSourceRead] = []
+    // One enter per open TCP listener, left by its cancel handler after close(fd): stopTCP waits on
+    // it so the address:port is free before the caller rebinds.
+    private let tcpListeners = DispatchGroup()
+    // TCP connections whose authorization (a `tailscale whois` subprocess) is running. Queue-only.
+    // Past maxPendingAuth a new connection is closed unanswered — a flood can't spawn unbounded whois.
+    private let maxPendingAuth: Int
+    private var pendingAuth = 0
     private var subscribers: [Int32: (source: DispatchSourceRead, tcp: Bool)] = [:]
     private var rows: [AgentRow] = []
     private var questionRecheckPending = false
@@ -51,9 +58,10 @@ final class BoardServer {
     private var payloadKey = ""
     private var lastSentAt = Date.distantPast
 
-    init(path: String, hostName: String) {
+    init(path: String, hostName: String, maxPendingAuth: Int = 4) {
         self.path = path
         self.hostName = hostName
+        self.maxPendingAuth = maxPendingAuth
     }
 
     // Bind + listen. A leftover socket file from an earlier run is replaced (the single-instance
@@ -82,12 +90,12 @@ final class BoardServer {
     // Listen on TCP at each address (numeric IPv4 / IPv6; a wildcard is refused — the caller passes
     // Tailscale addresses only). port 0 = an ephemeral port, shared by every address after the
     // first. `authorize(peerIP, peerPort)` runs off the queue for every accepted connection before
-    // anything is read; a refused peer gets one EPERM line and is closed. Returns the bound port, nil
-    // when no address could be bound.
+    // anything is read; a refused peer gets one EPERM line and is closed. Returns the bound port and
+    // the addresses actually bound (a subset of `addresses`, same order); nil when none could be bound.
     func startTCP(addresses: [String], port: UInt16,
-                  authorize: @escaping (String, UInt16) -> Bool) -> UInt16? {
+                  authorize: @escaping (String, UInt16) -> Bool) -> (port: UInt16, addresses: [String])? {
         var port = port
-        var bound: UInt16?
+        var bound: [String] = []
         for a in addresses {
             var v4 = sockaddr_in(), v6 = sockaddr_in6()
             let isV4 = inet_pton(AF_INET, a, &v4.sin_addr) == 1
@@ -119,17 +127,22 @@ final class BoardServer {
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             src.setEventHandler { [weak self] in self?.acceptPending(fd, authorize: authorize) }
-            src.setCancelHandler { close(fd) }
+            let group = tcpListeners
+            group.enter()
+            src.setCancelHandler { close(fd); group.leave() }
             queue.sync { tcpSources.append(src) }
             src.resume()
-            bound = port
+            bound.append(a)
         }
-        return bound
+        return bound.isEmpty ? nil : (port, bound)
     }
 
     // Close the TCP listeners and every TCP subscriber (Tailscale went away / its addresses changed).
+    // Returns once the listening fds are actually closed (their cancel handlers ran on the queue), so
+    // the caller can bind the same address:port again right away. Not to be called on the queue.
     func stopTCP() {
         queue.sync { stopTCPOnQueue() }
+        _ = tcpListeners.wait(timeout: .now() + 2)
     }
 
     private func stopTCPOnQueue() {
@@ -209,6 +222,7 @@ final class BoardServer {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listenFD, $0, &len) }
             }
             if fd < 0 { return }   // EAGAIN: drained
+            if authorize != nil && pendingAuth >= maxPendingAuth { close(fd); continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST)), serv = [CChar](repeating: 0, count: Int(NI_MAXSERV))
             if authorize != nil {
                 let named = withUnsafePointer(to: &ss) {
@@ -231,11 +245,16 @@ final class BoardServer {
             // The peer check (a `tailscale whois` for TCP) and the request line run off the server
             // queue — a slow peer must not stall pushes.
             let peerIP = String(cString: host), peerPort = UInt16(String(cString: serv)) ?? 0
+            if authorize != nil { pendingAuth += 1 }
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                if let authorize, !authorize(peerIP, peerPort) {
-                    _ = writeLine(fd, boardErrorLine("EPERM"))
-                    close(fd)
-                    return
+                if let authorize {
+                    let ok = authorize(peerIP, peerPort)
+                    self?.queue.async { self?.pendingAuth -= 1 }
+                    if !ok {
+                        _ = writeLine(fd, boardErrorLine("EPERM"))
+                        close(fd)
+                        return
+                    }
                 }
                 self?.handle(fd, tcp: authorize != nil)
             }
