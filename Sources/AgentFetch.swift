@@ -84,8 +84,9 @@ func fetchAgents() -> [AgentRow] {
             $0["ZELLIJ_SESSION_NAME"] != nil && ($0["TERM_PROGRAM"] == "vscode" || $0["REX_BLOCK"] != nil)
         }) ? processTable() : [:]
 
-    // Live Rex blocks, one `rex block ls` per distinct REX_SERVER per refresh, and only when some
-    // session carries REX_BLOCK. A pane's REX_BLOCK is inherited by anything started from it, so
+    // Live Rex blocks, per distinct REX_SERVER per refresh (`rex ls` for the sessions, then one
+    // `rex block ls -s` per session — it lists exactly one session), and only when some session
+    // carries REX_BLOCK. A session that fails to list just contributes nothing. A pane's REX_BLOCK is inherited by anything started from it, so
     // only a block its server lists right now counts as a home (resolveBackend). rex missing /
     // server down → no entries → those rows fall back to .other.
     // (A `let`: the concurrent row builders below read it.)
@@ -93,9 +94,14 @@ func fetchAgents() -> [AgentRow] {
         var live: [String: String?] = [:]
         let servers = Set(envs.values.compactMap { $0["REX_BLOCK"] != nil ? ($0["REX_SERVER"] ?? "") : nil })
         for server in servers {
-            if let out = rexCommand(["block", "ls", "--json"], server: server.isEmpty ? nil : server),
-               let blocks = parseRexBlocks(out) {
-                live.merge(blocks) { a, _ in a }
+            let server = server.isEmpty ? nil : server
+            guard let out = rexCommand(["ls", "--json"], server: server),
+                  let sessions = parseRexSessions(out) else { continue }
+            for session in sessions {
+                if let out = rexCommand(["block", "ls", "-s", session, "--json"], server: server),
+                   let blocks = parseRexBlocks(out) {
+                    live.merge(blocks) { a, _ in a }
+                }
             }
         }
         return live

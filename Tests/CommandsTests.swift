@@ -308,6 +308,18 @@ func runCommandsTests() {
         expectNil(parseRexBlocks("{\"other\":1}"), "unknown shape → nil")
     }
 
+    test("parseRexSessions: ls --json → session ids (measured 2026-12-21)") {
+        let json = """
+        {"sessions":[{"session_id":"session:01a28435-7e61-7c54-9f9a-9e2e6eb4aaa9","label":"rolling-cliff"},
+                     {"session_id":"session:b","label":"other"},
+                     {"label":"no id"}]}
+        """
+        expectEq(parseRexSessions(json), ["session:01a28435-7e61-7c54-9f9a-9e2e6eb4aaa9", "session:b"])
+        expectEq(parseRexSessions("{\"sessions\":[]}"), [], "no sessions is an answer, not a failure")
+        expectNil(parseRexSessions("not json"), "unparseable → nil (rex unavailable)")
+        expectNil(parseRexSessions("{\"other\":1}"), "unknown shape → nil")
+    }
+
     test("rexLocalAppClient: the app client on this Mac, not a remote one or a CLI") {
         let json = """
         {"clients":[

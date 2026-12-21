@@ -15,7 +15,12 @@ func runCommand(_ args: [String], cwd: String? = nil, ignoreExit: Bool = false, 
     // vars propagate into every process we spawn, and a nested herdr self-terminates. Harmless to
     // keep now that Shepherd never runs herdr itself. (Verified: herdr CLI
     // subcommands still work with all HERDR_* removed — they fall back to the default socket.)
-    var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("HERDR_") }
+    // Likewise REX_BLOCK / REX_SESSION / REX_CLIENT: rex scopes an unqualified command to the
+    // caller's own pane/session/client, so a Shepherd launched from a Rex pane would see only that
+    // pane's session (e.g. `rex block ls`). REX_SERVER stays — rexCommand overrides it per pane.
+    var env = ProcessInfo.processInfo.environment.filter {
+        !$0.key.hasPrefix("HERDR_") && !["REX_BLOCK", "REX_SESSION", "REX_CLIENT"].contains($0.key)
+    }
     env["GH_PROMPT_DISABLED"] = "1"
     env["GH_NO_UPDATE_NOTIFIER"] = "1"
     for (k, v) in extraEnv { env[k] = v }   // e.g. ZELLIJ_SESSION_NAME to target a specific session
@@ -179,7 +184,17 @@ func rexCommand(_ args: [String], server: String?) -> String? {
     return runCommand([rex, "--autostart=false"] + args, extraEnv: server.map { ["REX_SERVER": $0] } ?? [:])
 }
 
-// `rex block ls --json` → every live block id → its window id (nil for a block with no window).
+// `rex ls --json` (`{"sessions":[{session_id, label}]}`) → every session id. `rex block ls --json`
+// lists exactly one session (needs `-s`), so the live-block set is built per session from this.
+// nil = rex unavailable / unparseable.
+func parseRexSessions(_ out: String) -> [String]? {
+    guard let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let sessions = obj["sessions"] as? [[String: Any]] else { return nil }
+    return sessions.compactMap { $0["session_id"] as? String }
+}
+
+// `rex block ls -s <session> --json` → every live block id → its window id (nil for a block with no window).
 // nil = rex unavailable / unparseable, which callers treat as "no block is live".
 func parseRexBlocks(_ out: String) -> [String: String?]? {
     guard let d = out.data(using: .utf8),
