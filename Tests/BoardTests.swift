@@ -426,6 +426,19 @@ func runBoardTests() {
         expectEq(relaySelfDecision(remoteHostId: nil, localHostId: "h1"), false, "a host without an id isn't us")
     }
 
+    test("relaySelfDecision: no host_id → fall back to instance_id; neither → undecided") {
+        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i1", localInstanceId: "i1"), true)
+        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i2", localInstanceId: "i1"), false)
+        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: nil, localInstanceId: "i1"), false)
+        expectNil(relaySelfDecision(remoteHostId: "h", localHostId: nil, remoteInstanceId: "i1", localInstanceId: nil), "no local identity at all")
+        expectEq(relaySelfDecision(remoteHostId: "h1", localHostId: "h1", remoteInstanceId: "x", localInstanceId: "y"), true, "host id wins")
+    }
+
+    test("parseRexWhoami: instance id") {
+        expectEq(parseRexWhoami(#"{"principal":{},"instance_id":"abc"}"#)?.instanceId, "abc")
+        expectNil(parseRexWhoami(#"{"principal":{}}"#)?.instanceId)
+    }
+
     test("relayCheckFresh: decided results last 10 min, an unreachable host is retried after 90 s") {
         let at = Date(timeIntervalSince1970: 1000)
         expect(relayCheckFresh(isSelf: false, at: at, now: at.addingTimeInterval(599)), "decided, fresh")
@@ -434,13 +447,24 @@ func runBoardTests() {
         expect(!relayCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(91)), "unreachable: retried")
     }
 
-    test("RelayControl: reconciles coalesce; shutdown refuses new work and hands back the children") {
+    test("RelayControl: a tick mid-reconcile isn't lost — exactly one follow-up run, none after shutdown") {
         let c = RelayControl()
         expect(c.claimReconcile(), "first tick enqueues")
-        expect(!c.claimReconcile(), "a second tick while one is pending/running is dropped")
-        c.finishReconcile()
-        expect(c.claimReconcile(), "after it finishes, the next tick enqueues again")
-        c.finishReconcile()
+        expect(!c.claimReconcile(), "a second tick while one is pending/running isn't enqueued")
+        expect(!c.claimReconcile(), "…and several coalesce into one rerun")
+        expect(c.finishReconcile(), "the dropped tick asks for one more run")
+        expect(!c.finishReconcile(), "only one rerun")
+        expect(c.claimReconcile(), "afterwards the next tick enqueues again")
+        expect(!c.finishReconcile(), "no tick meanwhile → no rerun")
+        expect(c.claimReconcile(), "claim released")
+        expect(!c.claimReconcile(), "a tick arrives mid-reconcile")
+        _ = c.shutDown()
+        expect(!c.finishReconcile(), "no rerun after shutdown")
+        expect(!c.claimReconcile(), "no reconcile after shutdown")
+    }
+
+    test("RelayControl: children are tracked; shutdown hands them back") {
+        let c = RelayControl()
         let p = Process()
         expect(c.adopt(p), "a child is tracked while running")
         expect(!c.isShuttingDown, "not quitting yet")

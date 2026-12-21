@@ -267,11 +267,11 @@ func rexLocalAppClient(_ out: String, uid: Int, whoami: String? = nil) -> String
 
 // `rex whoami --json` → the server's host id (to tell a host label that is really this Mac) and
 // the principal it sees us as. nil = unparseable.
-func parseRexWhoami(_ out: String) -> (hostId: String?, principal: [String: Any])? {
+func parseRexWhoami(_ out: String) -> (hostId: String?, principal: [String: Any], instanceId: String?)? {
     guard let d = out.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
           let principal = obj["principal"] as? [String: Any] else { return nil }
-    return (obj["host_id"] as? String, principal)
+    return (obj["host_id"] as? String, principal, obj["instance_id"] as? String)
 }
 
 // Focus a Rex pane and bring its tab up on this Mac's Rex.app. `rex focus` changes the server-side

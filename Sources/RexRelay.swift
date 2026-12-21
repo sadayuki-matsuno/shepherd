@@ -82,12 +82,16 @@ func orphanForwardPids(_ psOut: String, localSocket: String) -> [Int32] {
     }
 }
 
-// Is a host label this Mac? nil = can't tell (our own `rex whoami` gave no host id): the caller
-// must neither decide nor cache — treating it as "not self" would relay this Mac to itself and
-// show every local card twice. A host that reports no id while we have one isn't us.
-func relaySelfDecision(remoteHostId: String?, localHostId: String?) -> Bool? {
-    guard let localHostId else { return nil }
-    return remoteHostId == localHostId
+// Is a host label this Mac? nil = can't tell (our own `rex whoami` gave neither host id nor
+// instance id): the caller must neither decide nor cache — treating it as "not self" would relay
+// this Mac to itself and show every local card twice. The host id is the identity; an older rex
+// without one is compared by server instance id instead. A host that reports no id while we have
+// one isn't us.
+func relaySelfDecision(remoteHostId: String?, localHostId: String?,
+                       remoteInstanceId: String? = nil, localInstanceId: String? = nil) -> Bool? {
+    if let localHostId { return remoteHostId == localHostId }
+    if let localInstanceId { return remoteInstanceId == localInstanceId }
+    return nil
 }
 
 // How long a host check holds: a decided self / not-self answer 10 min; an unreachable host
@@ -104,19 +108,30 @@ final class RelayControl {
     private let lock = NSLock()
     private var shuttingDown = false
     private var reconcileClaimed = false
+    private var rerunRequested = false
     private var children: [Process] = []
 
     var isShuttingDown: Bool { lock.lock(); defer { lock.unlock() }; return shuttingDown }
 
-    // true = the caller enqueues a reconcile; false = one is already pending/running, or we're quitting.
+    // true = the caller enqueues a reconcile; false = one is already pending/running (a rerun is
+    // remembered, so the request isn't lost), or we're quitting.
     func claimReconcile() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if shuttingDown || reconcileClaimed { return false }
+        if shuttingDown { return false }
+        if reconcileClaimed { rerunRequested = true; return false }
         reconcileClaimed = true
         return true
     }
 
-    func finishReconcile() { lock.lock(); reconcileClaimed = false; lock.unlock() }
+    // true = a tick arrived meanwhile: run exactly one more reconcile (the claim stays held, so
+    // further ticks coalesce into that one). Never after shutdown.
+    func finishReconcile() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if rerunRequested && !shuttingDown { rerunRequested = false; return true }
+        rerunRequested = false
+        reconcileClaimed = false
+        return false
+    }
 
     // Track a started child. false = quit already began: the caller terminates it itself.
     func adopt(_ p: Process) -> Bool {
@@ -152,6 +167,8 @@ final class RexRelay {
     private var forwards: [String: Forward] = [:]
     private var hosts: (labels: [String], at: Date)?
     private var localHostId: String?
+    private var localInstanceId: String?   // fallback self identity for a rex whoami without host_id
+    private var loggedNoIdentity = false
     // host label → (is it this Mac?, when checked); isSelf nil = unreachable then (negative cache,
     // relayCheckFresh). A label can point back at this Mac when Macs share a Rex home (every device
     // following it sees the same host list).
@@ -164,13 +181,12 @@ final class RexRelay {
     }
 
     // Called from the 30 s fallback timer, at launch and after a forward fails. All work on the relay
-    // queue; a tick while a reconcile is pending or running is dropped (it would only queue behind
-    // the same slow `rex` calls).
+    // queue; a tick while a reconcile is pending or running isn't queued behind it, but asks for one
+    // follow-up run after it (coalesced) — a backoff retry that fires mid-reconcile isn't lost.
     func tick() {
         guard control.claimReconcile() else { return }
         queue.async {
-            self.reconcile()
-            self.control.finishReconcile()
+            repeat { self.reconcile() } while self.control.finishReconcile()
         }
     }
 
@@ -195,24 +211,34 @@ final class RexRelay {
                 return   // rex not answering yet — try again next tick
             }
         }
-        if localHostId == nil {
-            localHostId = rexCommand(["whoami", "--json"], server: nil, timeout: 5).flatMap(parseRexWhoami)?.hostId
+        if localHostId == nil && localInstanceId == nil,
+           let me = rexCommand(["whoami", "--json"], server: nil, timeout: 5).flatMap(parseRexWhoami) {
+            localHostId = me.hostId
+            localInstanceId = me.instanceId
         }
-        // Without our own host id no label can be told from this Mac — decide nothing this tick.
-        guard let localHostId else { return }
+        // Without our own host id (or the instance id of an older rex) no label can be told from
+        // this Mac: decide nothing and start nothing, but still stop / clean up below.
+        let identityKnown = localHostId != nil || localInstanceId != nil
+        if !identityKnown && !loggedNoIdentity {
+            loggedNoIdentity = true
+            FileHandle.standardError.write("relay: local rex whoami has no host_id / instance_id — self-detection unavailable, not starting forwards\n".data(using: .utf8)!)
+        }
         let labels = hosts?.labels ?? []
         // Whoami every host whose check is stale, concurrently: one unreachable host costs its 5 s
         // timeout once, not once per host in a row.
-        let due = labels.filter { l in selfCheck[l].map { !relayCheckFresh(isSelf: $0.isSelf, at: $0.at, now: now) } ?? true }
-        var answers = [String?](repeating: nil, count: due.count)
+        let due = !identityKnown ? [] : labels.filter { l in selfCheck[l].map { !relayCheckFresh(isSelf: $0.isSelf, at: $0.at, now: now) } ?? true }
+        var answers = [(hostId: String?, instanceId: String?)?](repeating: nil, count: due.count)
         let answersLock = NSLock()
         DispatchQueue.concurrentPerform(iterations: due.count) { i in
             let id = rexCommand(["whoami", "--json"], server: nil, host: due[i], timeout: 5)
-                .flatMap(parseRexWhoami).map { $0.hostId ?? "" }   // "" = reached, but no host id
+                .flatMap(parseRexWhoami).map { (hostId: $0.hostId, instanceId: $0.instanceId) }   // nil = unreachable
             answersLock.lock(); answers[i] = id; answersLock.unlock()
         }
         for (i, label) in due.enumerated() {
-            let isSelf = answers[i].flatMap { relaySelfDecision(remoteHostId: $0.isEmpty ? nil : $0, localHostId: localHostId) }
+            let isSelf = answers[i].flatMap {
+                relaySelfDecision(remoteHostId: $0.hostId, localHostId: localHostId,
+                                  remoteInstanceId: $0.instanceId, localInstanceId: localInstanceId)
+            }
             selfCheck[label] = (isSelf, now)
         }
         var wanted: [String] = []
@@ -226,7 +252,13 @@ final class RexRelay {
                 // never reached yet gets its section with the reason, and is retried once the
                 // negative cache lapses.
                 if forwards[label] != nil { wanted.append(label) }
-                else { store.update(label) { $0.note = L("Rex で接続できません", "unreachable over Rex") }; keep.insert(label) }
+                else {
+                    store.update(label) {
+                        $0.note = identityKnown ? L("Rex で接続できません", "unreachable over Rex")
+                                                : L("自分の Mac か判別できません", "can't tell if this is this Mac")
+                    }
+                    keep.insert(label)
+                }
             }
         }
         keep.formUnion(wanted)
@@ -246,7 +278,7 @@ final class RexRelay {
             }
             guard let f = forwards[host] else { continue }
             if f.process == nil {
-                if now >= f.notBefore { start(host) }
+                if Date() >= f.notBefore { start(host) }   // fresh time: `now` predates the slow rex calls above
             } else if !f.client.isActive {
                 f.client.connect()
             } else if remoteBoardStale(lastHeard: store.state(for: host)?.lastHeard, now: now),
