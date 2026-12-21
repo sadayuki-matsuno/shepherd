@@ -196,6 +196,11 @@ extension AppDelegate {
             }
             for l in r.links { w("    link \(l.label): \(l.favicon ?? "") \(l.title.map { String($0.prefix(40)) } ?? "-") | \(l.url)") }
             if let lm = r.lastMessage { w("    last=\(lm.prefix(70))") }
+            // What another Mac's reply popover gets (boardRowsPayload — the wire form).
+            if r.status == "blocked" {
+                let q = boardRowsPayload([r]).first?["question"] as? String
+                w("    wire question=\(q.map { String($0.prefix(70)).replacingOccurrences(of: "\n", with: " ⏎ ") } ?? "nil")")
+            }
             for a in r.subagents { w("    subagent \(a.type) [\(a.working ? "working" : "idle")]\(a.name.map { " \($0)" } ?? "")") }
         }
         // Artifact shelf index — transcript source only, scanned synchronously, so a fixture run

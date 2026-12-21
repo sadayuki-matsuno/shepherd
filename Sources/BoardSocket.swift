@@ -164,10 +164,11 @@ final class BoardServer {
     // Latest local rows. An unchanged board sends nothing but a heartbeat, at most every 20 s — the
     // viewer's staleness clock (remoteBoardStaleAfter).
     //
-    // A blocked row whose question is still nil gets one re-read of its transcript a few seconds
-    // later (on this queue — file IO stays off the main thread): the registry flips to `waiting`
-    // a moment before the AskUserQuestion record is flushed, and the next refresh can be up to 30 s
-    // away. A permission prompt never has a question; its re-read just finds nothing, once per publish.
+    // A blocked row whose question is still nil gets one re-read a few seconds later (on this queue —
+    // file / subprocess IO stays off the main thread): the registry flips to `waiting` a moment
+    // before the dialog is drawn, and the next refresh can be up to 30 s away. The re-read is
+    // blockedQuestion — transcript, then a Rex pane's screen — and lands in its per-episode cache, so
+    // the next refresh's rows keep it. A row with no readable source just finds nothing, once per publish.
     func publish(rows: [AgentRow]) {
         queue.async {
             self.rows = rows
@@ -179,7 +180,9 @@ final class BoardServer {
                 self.questionRecheckPending = false
                 for i in self.rows.indices where self.rows[i].status == "blocked" && self.rows[i].question == nil
                     && self.rows[i].remoteHost == nil {
-                    self.rows[i].question = blockedPromptFromTranscript(cwd: self.rows[i].cwd, sessionId: self.rows[i].sessionId)
+                    let r = self.rows[i]
+                    self.rows[i].question = blockedQuestion(sessionId: r.sessionId, cwd: r.cwd, since: r.statusSince,
+                                                            screen: { r.rexPane.flatMap(rexPaneScreen) })
                 }
                 self.push()
             }

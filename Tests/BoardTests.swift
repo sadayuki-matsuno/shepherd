@@ -878,4 +878,135 @@ func runBoardTests() {
         } else { expect(false, "connect") }
         server.stop()
     }
+
+    // Root cause of the remote "couldn't read" popover (2026-12-21, measured on CLI 2.1.353): an
+    // interactive session does NOT write the AskUserQuestion assistant record (nor the text before
+    // it) while the dialog is open — it lands together with the tool_result once answered. So the
+    // transcript holds no question for the whole blocked episode, and the only place it exists is
+    // the pane's screen. This is a real `rex capture --trim` of that state.
+    let askScreen = """
+     ▐▛███▛█   Claude Code v2.1.353
+    ▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+     ▝▝   ▝▝   /private/tmp/askexp
+
+
+    ❯ Call the AskUserQuestion tool exactly once to ask me: 'Tea or coffee?' with
+      options Tea (description: green or black) and Coffee (description: espresso).
+      Before calling it, write one short sentence of text. Do nothing else.
+
+    ⏺ お茶かコーヒーか、確認します。
+
+    ────────────────────────────────────────────────────────────────────────────────
+      Ask · Drink
+
+      Tea or coffee?
+      ❯ 1. Tea
+           green or black
+        2. Coffee
+           espresso
+        3. Type something else
+
+      ↑/↓ to navigate · enter to select · esc to cancel
+    """
+
+    test("pendingDialogFromScreen: the open AskUserQuestion dialog from a real Rex capture") {
+        expectEq(pendingDialogFromScreen(askScreen),
+                 "Ask · Drink\n\nTea or coffee?\n  1. Tea\n     green or black\n  2. Coffee\n     espresso\n  3. Type something else",
+                 "the dialog below the last rule, cursor and footer stripped, dedented")
+    }
+
+    test("pendingDialogFromScreen: a permission prompt reads too; an idle input box / plain text is nil") {
+        let permission = """
+        ⏺ Bash(git clean -fdx)
+        ────────────────────────────────────────
+         Bash command
+
+           git clean -fdx
+
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. No, and tell Claude what to do differently (esc)
+
+         Esc to cancel · Tab to amend
+        """
+        expectEq(pendingDialogFromScreen(permission),
+                 "Bash command\n\n  git clean -fdx\n\nDo you want to proceed?\n  1. Yes\n  2. No, and tell Claude what to do differently (esc)")
+        let idle = """
+        ⏺ Here is the plan:
+          1. Read the file
+          2. Fix it
+        ────────────────────────────────────────
+        ❯
+        ────────────────────────────────────────
+          ? for shortcuts
+        """
+        expectNil(pendingDialogFromScreen(idle), "an idle input box has no numbered option below the last rule")
+        expectNil(pendingDialogFromScreen("1. just a list\n2. no rule"), "no rule, no dialog")
+        expectNil(pendingDialogFromScreen(""), "empty capture")
+    }
+
+    test("resolveBlockedQuestion: transcript first, then this episode's cached text, then the screen") {
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        var screenCalls = 0
+        let screen: () -> String? = { screenCalls += 1; return "Tea or coffee?" }
+        expectEq(resolveBlockedQuestion(cached: (since, "old"), since: since, transcript: { "from transcript" }, screen: screen),
+                 "from transcript", "the transcript record is authoritative once it exists")
+        expectEq(resolveBlockedQuestion(cached: (since, "cached"), since: since, transcript: { nil }, screen: screen),
+                 "cached", "same blocked episode: kept across refreshes")
+        expectEq(screenCalls, 0, "a cached episode doesn't capture the screen again")
+        expectEq(resolveBlockedQuestion(cached: (since.addingTimeInterval(-60), "previous episode"), since: since,
+                                        transcript: { nil }, screen: screen),
+                 "Tea or coffee?", "an earlier episode's text is never reused")
+        expectEq(screenCalls, 1)
+        expectNil(resolveBlockedQuestion(cached: nil, since: since, transcript: { nil }, screen: { nil }),
+                  "nothing anywhere: nil (the next refresh tries again)")
+    }
+
+    test("blockedQuestion: a blocked row whose transcript never gets the question keeps the screen's text") {
+        // The transcript holds only the user prompt — the real on-disk state while the dialog is open.
+        let savedProjects = claudeProjectsDir
+        claudeProjectsDir = (testTmpDir as NSString).appendingPathComponent("noflush-projects")
+        defer { claudeProjectsDir = savedProjects }
+        let cwd = "/tmp/noflush-repo", sid = "noflush0-1111"
+        let dir = (claudeProjectsDir as NSString).appendingPathComponent(sanitizeCwd(cwd))
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? (#"{"type":"user","message":{"role":"user","content":"ask me tea or coffee"}}"# + "\n")
+            .write(toFile: (dir as NSString).appendingPathComponent("\(sid).jsonl"), atomically: true, encoding: .utf8)
+        let since = Date(timeIntervalSince1970: 1_800_000_500)
+        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen }).map { String($0.prefix(26)) },
+                 "Ask · Drink\n\nTea or coffee", "read from the screen")
+        expectEq(blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { nil }).map { String($0.prefix(26)) },
+                 "Ask · Drink\n\nTea or coffee", "the next refresh keeps it even if the capture fails")
+        expectNil(blockedQuestion(sessionId: sid, cwd: cwd, since: since.addingTimeInterval(30), screen: { nil }),
+                  "a new blocked episode starts clean")
+    }
+
+    test("replyPreviewText: a remote row with no question / needs falls back to its wire lastMessage") {
+        var r = makeRow(sessionId: "r1", status: "blocked")
+        r.remoteHost = "studio"
+        r.lastMessage = "Shall I cap the retries?"
+        expectEq(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil), "Shall I cap the retries?",
+                 "no transcript here: the last message that crossed the wire")
+        r.question = "Cap the retries at 5?"
+        expectEq(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil), "Cap the retries at 5?",
+                 "the wire question leads")
+        expectEq(replyPreviewText(r, transcriptQuestion: "local Q", transcriptLast: "local last"), "local Q",
+                 "a local transcript question still wins")
+        r.question = nil; r.needs = "  "
+        expectEq(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: "said last"), "said last",
+                 "blank needs is skipped; the transcript's last text beats the wire copy")
+        r.lastMessage = nil
+        expectNil(replyPreviewText(r, transcriptQuestion: nil, transcriptLast: nil), "nothing: the caller shows its fallback")
+    }
+
+    test("blockedPreviewText: a remote blocked row parsed off the wire previews the screen-read question") {
+        var row = makeRow(sessionId: "q1", status: "blocked", backend: .rex)
+        row.question = pendingDialogFromScreen(askScreen)
+        row.lastMessage = "an older turn's text"
+        let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([row])])
+        if case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "studio") {
+            expectEq(rows.first.flatMap(blockedPreviewText)?.hasPrefix("Ask · Drink"), true,
+                     "the card preview leads with the question, not the stale last message")
+        } else { expect(false, "snapshot expected") }
+    }
 }

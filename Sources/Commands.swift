@@ -274,6 +274,41 @@ func parseRexWhoami(_ out: String) -> (hostId: String?, principal: [String: Any]
     return (obj["host_id"] as? String, principal, obj["instance_id"] as? String)
 }
 
+// The dialog a blocked Claude Code pane has open, read off its screen (`rex capture` text): the
+// block below the LAST horizontal rule, kept only if it holds a numbered option ("1. …") — an
+// AskUserQuestion or a permission prompt. The selection cursor (❯) and the key-hint footer (the
+// last line, when it mentions esc) are stripped, and the block is dedented. An idle input box's
+// last rule is followed by the shortcuts hint, never an option, so it reads nil. Only the screen's
+// tail is looked at — the capture carries the whole scrollback.
+func pendingDialogFromScreen(_ screen: String) -> String? {
+    let lines = screen.split(separator: "\n", omittingEmptySubsequences: false).suffix(80)
+    guard let rule = lines.lastIndex(where: {
+        let t = $0.trimmingCharacters(in: .whitespaces)
+        return t.count >= 10 && t.allSatisfy { $0 == "─" }
+    }) else { return nil }
+    var block = lines[(rule + 1)...].map { line -> String in
+        var l = line.replacingOccurrences(of: "❯", with: " ")
+        while l.last?.isWhitespace == true { l.removeLast() }
+        return l
+    }
+    func trimBlankEnds() {
+        while block.last?.isEmpty == true { block.removeLast() }
+        while block.first?.isEmpty == true { block.removeFirst() }
+    }
+    trimBlankEnds()
+    if block.last?.lowercased().contains("esc") == true { block.removeLast(); trimBlankEnds() }
+    guard block.contains(where: { $0.range(of: #"^\s*\d+\.\s+\S"#, options: .regularExpression) != nil }) else { return nil }
+    let indent = block.filter { !$0.isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
+    return block.map { String($0.dropFirst(min(indent, $0.count))) }.joined(separator: "\n")
+}
+
+// A LOCAL Rex pane's screen text, for pendingDialogFromScreen. Another Mac's pane is never captured
+// from here — its own Shepherd reads it and sends the question over the wire. Call off the main thread.
+func rexPaneScreen(_ pane: RexPane) -> String? {
+    guard pane.host == nil else { return nil }
+    return rexCommand(["capture", "-b", pane.blockId, "--trim"], server: pane.server, timeout: 5)
+}
+
 // Focus a Rex pane and bring its tab up on this Mac's Rex.app. `rex focus` changes the server-side
 // focus (shared by every connected client — user-approved). The local app's view only follows via
 // a client action, `session.select`, which needs the app's Remote Control enabled; with it off

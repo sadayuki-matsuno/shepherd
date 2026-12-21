@@ -878,6 +878,27 @@ func blockedPreviewText(_ row: AgentRow) -> String? {
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
 }
 
+// The reply popover's text, in the same spirit as blockedPreviewText but with this Mac's own
+// transcript reads in front: the transcript's question, the row's question (a remote row's came over
+// the wire), the daemon's needs, the transcript's last text, then the row's lastMessage — the only
+// account a REMOTE row with no question has (no transcript here). nil = the caller's "couldn't read".
+func replyPreviewText(_ row: AgentRow, transcriptQuestion: String?, transcriptLast: String?) -> String? {
+    [transcriptQuestion, row.question, row.needs, transcriptLast, row.lastMessage].lazy
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+}
+
+// A blocked row's question: the transcript's record when it exists; else the text already found in
+// this blocked episode (`since` = the row's statusSince — a new episode never reuses an old text);
+// else the pane's screen. An interactive session writes the AskUserQuestion record only once it is
+// answered (CLI 2.1.353 — CLAUDE.md landmine list), so for the whole episode the screen is the only
+// source, and the cache keeps a one-time read across refreshes.
+func resolveBlockedQuestion(cached: (since: Date, text: String)?, since: Date,
+                            transcript: () -> String?, screen: () -> String?) -> String? {
+    if let t = transcript() { return t }
+    if let c = cached, c.since == since { return c.text }
+    return screen()
+}
+
 // What the brand bar's minimize button does (⚙ menu, defaults `minimizeAction`). menuBar hides
 // the HUD entirely (the menu-bar icon brings it back); strip shrinks to the minimized strip.
 enum MinimizeAction: String { case menuBar, strip }
