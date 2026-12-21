@@ -187,8 +187,12 @@
       with that Mac's sessions in the same repo columns and cards you already know. Nothing to configure,
       but Shepherd has to be running on the other Mac too, and both Macs must be on the same Tailscale
       tailnet, signed in as the same Tailscale user, with the Tailscale CLI available. Each Shepherd serves
-      its own board read-only on TCP port <code>47619</code>, bound to its Tailscale addresses only, and this
-      Mac connects to the host's MagicDNS name (taken from its Rex endpoint). There are no secrets to set
+      its own board read-only on TCP port <code>47619</code>, bound to its Tailscale addresses only, and writes
+      the addresses it is listening on to <code>~/Library/Application Support/Shepherd/board-endpoint.json</code>.
+      This Mac fetches that file over Rex (<code>rex -S &lt;host&gt; cp</code>) and connects to those
+      addresses — not to the host's Rex endpoint, which is the Rex server's own Tailscale node and doesn't
+      carry Shepherd's port. If the file isn't there, the host's bar says the other Mac's Shepherd isn't
+      listening on Tailscale, and Shepherd keeps retrying. There are no secrets to set
       up: every incoming connection is checked with <code>tailscale whois</code>, and only devices of the
       same Tailscale user are admitted (tagged devices are refused). If the macOS firewall is on, it asks
       once to allow incoming connections for Shepherd.
@@ -200,8 +204,12 @@
       できます。中身は見慣れたリポジトリ列とカードそのままです。設定は不要ですが、相手の Mac でも Shepherd が
       動いていて、両方の Mac が同じ Tailscale の tailnet に同じ Tailscale ユーザーでログインし、Tailscale の
       CLI が使える必要があります。各 Shepherd は自分の盤面を TCP ポート <code>47619</code> で読み取り専用で
-      公開し（待ち受けるのは自分の Tailscale アドレスだけ）、この Mac は相手の MagicDNS 名（Rex の
-      エンドポイントから取得）に接続します。秘密鍵などの設定は不要です: 受けた接続はすべて
+      公開し（待ち受けるのは自分の Tailscale アドレスだけ）、待ち受けているアドレスを
+      <code>~/Library/Application Support/Shepherd/board-endpoint.json</code> に書きます。この Mac はその
+      ファイルを Rex 経由（<code>rex -S &lt;ホスト&gt; cp</code>）で読み、書かれたアドレスに接続します — Rex の
+      エンドポイントには接続しません（あれは Rex サーバ自身の Tailscale ノードで、Shepherd のポートは
+      届きません）。ファイルが無いと、ホストのバーに「相手の Shepherd が Tailscale で待ち受けていません」と
+      出て、自動で再試行します。秘密鍵などの設定は不要です: 受けた接続はすべて
       <code>tailscale whois</code> で確認し、同じ Tailscale ユーザーのデバイスだけを受け付けます（タグ付きの
       デバイスは拒否）。macOS のファイアウォールが有効なら、受信接続の許可を1回だけ聞かれます。
     </p>
