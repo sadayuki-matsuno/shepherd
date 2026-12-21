@@ -47,7 +47,7 @@ extension AppDelegate {
     // Clear and release the deck when Shepherd quits, so it doesn't keep showing a
     // stale board. Runs synchronously during termination (menu → Quit).
     func applicationWillTerminate(_ notification: Notification) {
-        stopRemoteBoards()   // SIGTERM the relay's forwards (rex closes their blocks) + drop board.sock
+        stopRemoteBoards()   // stop watching other Macs + close board.sock and the Tailscale listener
         blinkTimer?.invalidate()
         guard let d = deck else { return }
         deck = nil
@@ -172,8 +172,8 @@ extension AppDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh()
-            // The relay's heartbeat: (re)start forwards, resubscribe dropped hosts — off-main.
-            self?.rexRelay?.tick()
+            // Remote boards' heartbeat: Tailscale listener in step, resubscribe dropped hosts — off-main.
+            self?.tickRemoteBoards()
         }
         startRemoteBoards()
         refresh()

@@ -3,19 +3,22 @@ import Foundation
 // MARK: - Board socket protocol (Rex stage 2, #39)
 //
 // Every Mac's Shepherd serves its own board on an owner-only Unix socket
-// (~/Library/Application Support/Shepherd/board.sock — BoardServer), and a viewing Mac reaches
-// another Mac's socket through `rex forward` (RexRelay). Newline-delimited JSON, one request line
-// in, cc-daemon style:
+// (~/Library/Application Support/Shepherd/board.sock — BoardServer) and on TCP boardTCPPort bound
+// to its Tailscale addresses, where only nodes of the same tailnet user are admitted
+// (Tailscale.swift). A viewing Mac connects to the other Macs over TCP (RemoteBoardWatcher). Both
+// transports speak the same read-only protocol. Newline-delimited JSON, one request line in,
+// cc-daemon style:
 //   {"proto":1,"op":"list"}       → one snapshot line, then the server closes
 //   {"proto":1,"op":"subscribe"}  → a snapshot line now, then a snapshot line per change and a
 //                                   heartbeat line when nothing changed for a while
 //   anything else                 → {"proto":1,"type":"error","error":"EPROTO"|"EBADOP"|"EBADREQ"}
+//   (TCP, a peer that isn't this tailnet user → {"proto":1,"type":"error","error":"EPERM"}, closed)
 // Messages: {"proto":1,"type":"snapshot","host":<hostname>,"at":<epoch s>,"rows":[…]},
 //           {"proto":1,"type":"heartbeat","at":<epoch s>}.
 // Only LOCAL rows are served: a remote row never goes back out, so two Macs watching each other
 // can't loop. Local-only facts (pid — only whether there is one, `hasProcess` — zellij session/pane, editor bundle id, config dir, the pane's
 // REX_SERVER path) are dropped — nothing on another Mac can use them. Pure functions here; the
-// socket IO lives in BoardServer.swift / BoardClient.swift.
+// socket IO lives in BoardSocket.swift.
 
 let boardProtocolVersion = 1
 
@@ -145,8 +148,8 @@ enum BoardMessage {
     case error(String)
 }
 
-// Parse one line from another Mac's board into rows for THIS board. `via` is the Rex host label the
-// line arrived through: it tags every row (remoteHost), addresses its pane (`-S <via>`), and
+// Parse one line from another Mac's board into rows for THIS board. `via` is the Rex host label of
+// the Mac it came from: it tags every row (remoteHost), addresses its pane (`-S <via>`), and
 // namespaces its repo grouping so a same-path repo on this Mac doesn't merge with it. Additive: a
 // malformed row is skipped, an unknown proto or shape is nil.
 func parseBoardLine(_ line: String, via host: String) -> BoardMessage? {

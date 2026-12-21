@@ -1,7 +1,7 @@
 import Foundation
 
-// Rex stage 2 (#39): the board socket protocol, remote rows, the relay's pure decisions, and the
-// Rex app-client match over Tailscale.
+// Rex stage 2 (#39): the board socket protocol, remote rows, the Tailscale endpoint's auth
+// decisions, the remote watcher's pure decisions, and the Rex app-client match over Tailscale.
 
 private func richLocalRow() -> AgentRow {
     var row = richLocalRowBase()
@@ -63,6 +63,22 @@ private func connectUnix(_ path: String) -> Int32? {
     }
     if ok != 0 { close(fd); return nil }
     var tv = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    return fd
+}
+
+private func connectTCP(_ port: UInt16) -> Int32? {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let ok = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    if ok != 0 { close(fd); return nil }
+    var tv = timeval(tv_sec: 5, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     return fd
 }
@@ -289,26 +305,74 @@ func runBoardTests() {
         expect(boards.flatMap { $0.rows }.contains { $0.status == "blocked" }, "shows the blocked state")
     }
 
-    test("parseRexHosts: rex hosts --json → labels (measured 2026-12-21)") {
+    test("parseRexHosts: rex hosts --json → label + the endpoint's host name (measured 2026-12-21)") {
         let json = """
         {"home":{"label":"","endpoint":"unix:///x","this_machine":true,"reached":true},
-         "hosts":[{"host":{"endpoints":["https://studio.ts.net"],"id":"host:1","label":"ma2no-mac-studio"},"from":"home","held":false},
+         "hosts":[{"host":{"endpoints":["https://ma2no-mac.barbel-betta.ts.net"],"id":"host:1","label":"ma2no-mac-studio"},"from":"home","held":false},
                   {"host":{"id":"host:2","label":""},"from":"home"},
-                  {"host":{"id":"host:3","label":"mini"},"from":"this_machine"}],
+                  {"host":{"id":"host:3","label":"mini","endpoints":["unix:///tmp/rex.sock"]},"from":"this_machine"},
+                  {"host":{"id":"host:4","label":"air","endpoints":["unix:///x","https://air.tail.ts.net:8443/rex"]}}],
          "warnings":[]}
         """
-        expectEq(parseRexHosts(json), ["ma2no-mac-studio", "mini"])
-        expectEq(parseRexHosts("{\"hosts\":[]}"), [])
+        let hosts = parseRexHosts(json)
+        expectEq(hosts?.map { $0.label }, ["ma2no-mac-studio", "mini", "air"])
+        expectEq(hosts?.map { $0.address ?? "-" }, ["ma2no-mac.barbel-betta.ts.net", "-", "air.tail.ts.net"],
+                 "the MagicDNS name from the first http(s) endpoint; none for a unix-only host")
+        expectEq(parseRexHosts("{\"hosts\":[]}")?.count, 0)
         expectNil(parseRexHosts("nope"))
     }
 
-    test("rexSessionId(labeled:): find the relay session in rex ls --json") {
-        let json = """
-        {"sessions":[{"session_id":"session:a","label":"polished-bay"},{"session_id":"session:r","label":"shepherd-relay"}]}
+    test("parseTailscaleStatus: running, self user, only Tailscale addresses; fail closed otherwise") {
+        let status = """
+        {"Version":"1.80.0","BackendState":"Running","TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1"],
+         "Self":{"ID":"nX","HostName":"pc0037","DNSName":"pc0037.barbel-betta.ts.net.","UserID":8421,
+                 "TailscaleIPs":["100.101.102.103","fd7a:115c:a1e0::1","192.168.1.5"],"Online":true},
+         "User":{"8421":{"ID":8421,"LoginName":"me@example.com"}}}
         """
-        expectEq(rexSessionId(labeled: "shepherd-relay", in: json), "session:r")
-        expectNil(rexSessionId(labeled: "shepherd-relay", in: "{\"sessions\":[{\"session_id\":\"session:a\",\"label\":\"x\"}]}"))
-        expectNil(rexSessionId(labeled: "shepherd-relay", in: "junk"))
+        let me = parseTailscaleStatus(status)
+        expectEq(me?.userId, 8421)
+        expectEq(me?.ips ?? [], ["100.101.102.103", "fd7a:115c:a1e0::1"], "a non-Tailscale address is never listened on")
+        expectNil(parseTailscaleStatus(status.replacingOccurrences(of: "\"Running\"", with: "\"Stopped\"")), "not running → no listener")
+        expectNil(parseTailscaleStatus(status.replacingOccurrences(of: "\"UserID\":8421,", with: "")), "no self user → no listener")
+        let tagged = status.replacingOccurrences(of: "\"UserID\":8421,", with: "\"UserID\":8421,\"Tags\":[\"tag:server\"],")
+        expectNil(parseTailscaleStatus(tagged), "a tagged node's user is the shared tagged-devices user — can't authenticate by it")
+        let noIPs = status.replacingOccurrences(of: "\"100.101.102.103\",\"fd7a:115c:a1e0::1\",\"192.168.1.5\"", with: "\"192.168.1.5\"")
+        expectNil(parseTailscaleStatus(noIPs), "no Tailscale address → nothing to listen on")
+        expectNil(parseTailscaleStatus("junk"))
+        expectNil(parseTailscaleStatus("{\"BackendState\":\"Running\",\"Self\":{\"UserID\":true,\"TailscaleIPs\":[\"100.64.0.1\"]}}"),
+                  "a non-numeric user id is unparseable")
+    }
+
+    test("parseTailscaleWhois + tailscalePeerAllowed: only the same tailnet user, never a tagged node; fail closed") {
+        let mine = """
+        {"Node":{"ID":7,"Name":"studio.barbel-betta.ts.net.","User":8421,"Addresses":["100.70.1.2/32"]},
+         "UserProfile":{"ID":8421,"LoginName":"me@example.com","DisplayName":"Me"}}
+        """
+        let other = mine.replacingOccurrences(of: "8421", with: "9999")
+        let tagged = mine.replacingOccurrences(of: "\"User\":8421,", with: "\"User\":8421,\"Tags\":[\"tag:ci\"],")
+        expectEq(parseTailscaleWhois(mine)?.userId, 8421)
+        expect(parseTailscaleWhois(tagged)?.tagged == true, "tags are read")
+        expect(tailscalePeerAllowed(parseTailscaleWhois(mine), selfUser: 8421), "same user → accepted")
+        expect(!tailscalePeerAllowed(parseTailscaleWhois(other), selfUser: 8421), "another user (a shared node) → rejected")
+        expect(!tailscalePeerAllowed(parseTailscaleWhois(tagged), selfUser: 8421), "a tagged node → rejected")
+        expect(!tailscalePeerAllowed(nil, selfUser: 8421), "whois failed → rejected")
+        expect(!tailscalePeerAllowed(parseTailscaleWhois(mine), selfUser: nil), "own user unknown → rejected")
+        expectNil(parseTailscaleWhois("{\"Node\":{}}"), "no UserProfile → unparseable")
+        expectNil(parseTailscaleWhois("junk"))
+    }
+
+    test("isTailscaleIP: CGNAT 100.64/10 and fd7a:115c:a1e0::/48 only") {
+        for ok in ["100.64.0.1", "100.127.255.254", "100.101.102.103", "fd7a:115c:a1e0::1", "FD7A:115C:A1E0:AB12::5"] {
+            expect(isTailscaleIP(ok), ok)
+        }
+        for bad in ["0.0.0.0", "::", "127.0.0.1", "100.63.255.255", "100.128.0.1", "192.168.1.5", "fd7a:115c:a1e1::1",
+                    "fe80::1", "100.64.0", "junk", ""] {
+            expect(!isTailscaleIP(bad), bad)
+        }
+    }
+
+    test("boardTCPPort: fixed and documented") {
+        expectEq(boardTCPPort, 47619)
     }
 
     test("parseRexWhoami: host id + principal (measured 2026-12-21)") {
@@ -347,53 +411,15 @@ func runBoardTests() {
         expectEq(rexLocalAppClient(clients, uid: 501, whoami: localWhoami), "client:studio-app")
     }
 
-    test("relay: forward args use -S <host label>, the relay session, and the literal remote ~ path") {
-        let args = relayForwardArgs(host: "ma2no-mac-studio", session: "session:r", localSocket: "/tmp/x/studio.sock")
-        expectEq(args, ["--autostart=false", "-S", "ma2no-mac-studio", "forward", "new", "-s", "session:r",
-                        "-L", "/tmp/x/studio.sock:~/Library/Application Support/Shepherd/board.sock"])
-        expect(!args.contains { $0.contains("REX_SERVER") }, "never REX_SERVER — an unreachable one falls back to local")
-    }
-
-    test("relaySocketPath: a safe file name per host, short enough for sun_path") {
-        let dir = "/Users/me/Library/Application Support/Shepherd/remote"
-        expectEq(relaySocketPath(dir: dir, host: "ma2no-mac-studio"), dir + "/ma2no-mac-studio.sock")
-        let odd = relaySocketPath(dir: dir, host: "my host/../x:y")
-        expect(!odd.dropFirst(dir.count + 1).contains("/") && !odd.contains(":"), "no slash or colon from the label: \(odd)")
-        let long = relaySocketPath(dir: dir, host: String(repeating: "verylonghostlabel", count: 8))
-        expect(long.utf8.count <= 103, "fits sun_path (\(long.utf8.count))")
-        expect(long != relaySocketPath(dir: dir, host: String(repeating: "verylonghostlabel", count: 9)),
-               "long labels still get distinct paths")
-    }
-
-    test("relayHostPlan: start new hosts, stop vanished ones") {
-        let plan = relayHostPlan(wanted: ["a", "b", "c"], running: ["b", "d"])
-        expectEq(plan.start, ["a", "c"])
-        expectEq(plan.stop, ["d"])
-        let none = relayHostPlan(wanted: [], running: ["x"])
-        expectEq(none.start, [])
-        expectEq(none.stop, ["x"])
-    }
-
-    test("relayAfterExit: exponential backoff, reset after a long healthy run") {
-        let first = relayAfterExit(previousFailures: 0, ranFor: 2)
+    test("remoteRetryAfter: exponential backoff, reset after a long healthy run") {
+        let first = remoteRetryAfter(previousFailures: 0, ranFor: 2)
         expectEq(first.failures, 1); expectEq(first.delay, 5)
-        let third = relayAfterExit(previousFailures: 2, ranFor: 2)
+        let third = remoteRetryAfter(previousFailures: 2, ranFor: 2)
         expectEq(third.failures, 3); expectEq(third.delay, 20)
-        expectEq(relayAfterExit(previousFailures: 20, ranFor: 2).delay, 300, "capped at 5 min")
-        let healthy = relayAfterExit(previousFailures: 6, ranFor: 600)
-        expectEq(healthy.failures, 1, "a forward that ran a while counts as a fresh failure")
+        expectEq(remoteRetryAfter(previousFailures: 20, ranFor: 2).delay, 300, "capped at 5 min")
+        let healthy = remoteRetryAfter(previousFailures: 6, ranFor: 600)
+        expectEq(healthy.failures, 1, "a connection that ran a while counts as a fresh failure")
         expectEq(healthy.delay, 5)
-    }
-
-    test("orphanForwardPids: an earlier Shepherd's forward for the same local socket") {
-        let sock = "/Users/me/Library/Application Support/Shepherd/remote/studio.sock"
-        let ps = """
-          101 /Applications/Rex Server.app/Contents/MacOS/rex --autostart=false -S studio forward new -s session:r -L \(sock):~/Library/Application Support/Shepherd/board.sock
-          102 /Applications/Rex Server.app/Contents/MacOS/rex --autostart=false -S mini forward new -s session:r -L /Users/me/Library/Application Support/Shepherd/remote/mini.sock:~/x
-          103 vim \(sock)
-          104 /usr/bin/rex forward new -L \(sock)x:~/y
-        """
-        expectEq(orphanForwardPids(ps, localSocket: sock), [101])
     }
 
     test("BoardServer: list / subscribe / bad proto over a real unix socket") {
@@ -439,13 +465,61 @@ func runBoardTests() {
         expect(!FileManager.default.fileExists(atPath: path), "stop removes the socket file")
     }
 
-    test("BoardClient: subscribes, stores tagged rows, notices the drop") {
-        let path = (testTmpDir as NSString).appendingPathComponent("c.sock")
-        let server = BoardServer(path: path, hostName: "remote-mac")
-        expect(server.start(), "server binds")
+    test("BoardServer TCP: read-only, every connection authorized first; a rejected peer gets EPERM") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("t.sock"), hostName: "tcp-mac")
+        var allow = true
+        let lock = NSLock()
+        var asked: [String] = []
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { ip, port in
+            lock.lock(); defer { lock.unlock() }
+            asked.append("\(ip):\(port)")
+            return allow
+        }) else { expect(false, "binds 127.0.0.1"); return }
+        server.publish(rows: [makeRow(sessionId: "t1", status: "working")])
+        if let fd = connectTCP(port) {
+            send(fd, "{\"proto\":1,\"op\":\"list\"}")
+            if case .snapshot(let host, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
+                expectEq(host, "tcp-mac")
+                expectEq(rows.map { $0.sessionId }, ["t1"])
+            } else { expect(false, "list over TCP") }
+            close(fd)
+        } else { expect(false, "connect") }
+        lock.lock(); expect(asked.count == 1 && asked[0].hasPrefix("127.0.0.1:"), "the peer address went to the authorizer: \(asked)"); lock.unlock()
+        if let fd = connectTCP(port) {
+            send(fd, "{\"proto\":1,\"op\":\"reply\",\"text\":\"x\"}")
+            if case .error(let code)? = parseBoardLine(readLine(fd) ?? "", via: "h") { expectEq(code, "EBADOP", "only list / subscribe") }
+            else { expect(false, "EBADOP expected") }
+            close(fd)
+        }
+        lock.lock(); allow = false; lock.unlock()
+        if let fd = connectTCP(port) {
+            send(fd, "{\"proto\":1,\"op\":\"list\"}")
+            if case .error(let code)? = parseBoardLine(readLine(fd) ?? "", via: "h") { expectEq(code, "EPERM") }
+            else { expect(false, "a rejected peer gets EPERM, never a snapshot") }
+            expectNil(readLine(fd), "and is closed")
+            close(fd)
+        }
+        server.stop()
+        expectNil(connectTCP(port), "stop closes the TCP listener too")
+    }
+
+    test("BoardServer.startTCP: refuses wildcard addresses") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("w.sock"), hostName: "m")
+        expectNil(server.startTCP(addresses: ["0.0.0.0", "::"], port: 0, authorize: { _, _ in true }), "never all interfaces")
+        server.stop()
+    }
+
+    test("BoardClient: subscribes over TCP, stores tagged rows, notices the drop") {
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("c.sock"), hostName: "remote-mac")
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+            expect(false, "server binds"); return
+        }
         server.publish(rows: [makeRow(sessionId: "s9", status: "idle")])
         let store = RemoteBoardStore()
-        let client = BoardClient(host: "studio", socketPath: path, store: store)
+        let client = BoardClient(host: "studio", address: "127.0.0.1", port: port, store: store)
+        let ended = NSLock()
+        var endedHeard: Bool?
+        client.onEnd = { heard in ended.lock(); endedHeard = heard; ended.unlock() }
         client.connect()
         expect(waitUntil(3) { store.state(for: "studio")?.rows.first?.sessionId == "s9" }, "snapshot stored")
         expectEq(store.state(for: "studio")?.rows.first?.remoteHost, "studio")
@@ -455,6 +529,22 @@ func runBoardTests() {
         server.stop()
         expect(waitUntil(3) { store.state(for: "studio")?.connected == false }, "a drop is noticed")
         expectEq(store.state(for: "studio")?.rows.count, 1, "rows stay (dimmed by staleness), not wiped")
+        expect(waitUntil(3) { ended.lock(); defer { ended.unlock() }; return endedHeard == true }, "onEnd reports a session that heard the board")
+    }
+
+    test("BoardClient: an unreachable address ends without hearing anything") {
+        let store = RemoteBoardStore()
+        // A port nothing listens on (bound then closed).
+        let probe = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("p.sock"), hostName: "m")
+        let port = probe.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) ?? 1
+        probe.stop()
+        let client = BoardClient(host: "gone", address: "127.0.0.1", port: port, store: store)
+        let ended = NSLock()
+        var endedHeard: Bool?
+        client.onEnd = { heard in ended.lock(); endedHeard = heard; ended.unlock() }
+        client.connect()
+        expect(waitUntil(6) { ended.lock(); defer { ended.unlock() }; return endedHeard == false }, "refused → onEnd(false)")
+        expect(!client.isActive, "inactive after the failed attempt")
     }
 
     test("boardRowsPayload/parseBoardLine: hasProcess crosses the wire (pid itself never does)") {
@@ -497,20 +587,20 @@ func runBoardTests() {
         expectNil(parkedChip(withPid, now: now), "a remote row goes by hasProcess, never a pid")
     }
 
-    test("relaySelfDecision: no local host id → undecided (nil), never 'not self'") {
-        expectNil(relaySelfDecision(remoteHostId: "h1", localHostId: nil), "can't tell without our own id")
-        expectNil(relaySelfDecision(remoteHostId: nil, localHostId: nil))
-        expectEq(relaySelfDecision(remoteHostId: "h1", localHostId: "h1"), true)
-        expectEq(relaySelfDecision(remoteHostId: "h2", localHostId: "h1"), false)
-        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: "h1"), false, "a host without an id isn't us")
+    test("remoteSelfDecision: no local host id → undecided (nil), never 'not self'") {
+        expectNil(remoteSelfDecision(remoteHostId: "h1", localHostId: nil), "can't tell without our own id")
+        expectNil(remoteSelfDecision(remoteHostId: nil, localHostId: nil))
+        expectEq(remoteSelfDecision(remoteHostId: "h1", localHostId: "h1"), true)
+        expectEq(remoteSelfDecision(remoteHostId: "h2", localHostId: "h1"), false)
+        expectEq(remoteSelfDecision(remoteHostId: nil, localHostId: "h1"), false, "a host without an id isn't us")
     }
 
-    test("relaySelfDecision: no host_id → fall back to instance_id; neither → undecided") {
-        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i1", localInstanceId: "i1"), true)
-        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i2", localInstanceId: "i1"), false)
-        expectEq(relaySelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: nil, localInstanceId: "i1"), false)
-        expectNil(relaySelfDecision(remoteHostId: "h", localHostId: nil, remoteInstanceId: "i1", localInstanceId: nil), "no local identity at all")
-        expectEq(relaySelfDecision(remoteHostId: "h1", localHostId: "h1", remoteInstanceId: "x", localInstanceId: "y"), true, "host id wins")
+    test("remoteSelfDecision: no host_id → fall back to instance_id; neither → undecided") {
+        expectEq(remoteSelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i1", localInstanceId: "i1"), true)
+        expectEq(remoteSelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: "i2", localInstanceId: "i1"), false)
+        expectEq(remoteSelfDecision(remoteHostId: nil, localHostId: nil, remoteInstanceId: nil, localInstanceId: "i1"), false)
+        expectNil(remoteSelfDecision(remoteHostId: "h", localHostId: nil, remoteInstanceId: "i1", localInstanceId: nil), "no local identity at all")
+        expectEq(remoteSelfDecision(remoteHostId: "h1", localHostId: "h1", remoteInstanceId: "x", localInstanceId: "y"), true, "host id wins")
     }
 
     test("parseRexWhoami: instance id") {
@@ -518,16 +608,16 @@ func runBoardTests() {
         expectNil(parseRexWhoami(#"{"principal":{}}"#)?.instanceId)
     }
 
-    test("relayCheckFresh: decided results last 10 min, an unreachable host is retried after 90 s") {
+    test("remoteCheckFresh: decided results last 10 min, an unreachable host is retried after 90 s") {
         let at = Date(timeIntervalSince1970: 1000)
-        expect(relayCheckFresh(isSelf: false, at: at, now: at.addingTimeInterval(599)), "decided, fresh")
-        expect(!relayCheckFresh(isSelf: true, at: at, now: at.addingTimeInterval(601)), "decided, expired")
-        expect(relayCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(89)), "unreachable: negative-cached")
-        expect(!relayCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(91)), "unreachable: retried")
+        expect(remoteCheckFresh(isSelf: false, at: at, now: at.addingTimeInterval(599)), "decided, fresh")
+        expect(!remoteCheckFresh(isSelf: true, at: at, now: at.addingTimeInterval(601)), "decided, expired")
+        expect(remoteCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(89)), "unreachable: negative-cached")
+        expect(!remoteCheckFresh(isSelf: nil, at: at, now: at.addingTimeInterval(91)), "unreachable: retried")
     }
 
-    test("RelayControl: a tick mid-reconcile isn't lost — exactly one follow-up run, none after shutdown") {
-        let c = RelayControl()
+    test("RemoteWatchControl: a tick mid-reconcile isn't lost — exactly one follow-up run, none after shutdown") {
+        let c = RemoteWatchControl()
         expect(c.claimReconcile(), "first tick enqueues")
         expect(!c.claimReconcile(), "a second tick while one is pending/running isn't enqueued")
         expect(!c.claimReconcile(), "…and several coalesce into one rerun")
@@ -542,20 +632,6 @@ func runBoardTests() {
         expect(!c.claimReconcile(), "no reconcile after shutdown")
     }
 
-    test("RelayControl: children are tracked; shutdown hands them back") {
-        let c = RelayControl()
-        let p = Process()
-        expect(c.adopt(p), "a child is tracked while running")
-        expect(!c.isShuttingDown, "not quitting yet")
-        let children = c.shutDown()
-        expect(children.count == 1 && children.first === p, "shutdown hands back every tracked child")
-        expect(c.isShuttingDown, "quitting")
-        expect(!c.claimReconcile(), "no reconcile after shutdown")
-        expect(!c.adopt(Process()), "a child started after shutdown must be killed by its starter")
-        c.release(p)
-        expect(c.shutDown().isEmpty, "released children are gone")
-    }
-
     test("RemoteBoardStore: updateIfPresent never recreates a removed host; retain drops unwanted labels") {
         let store = RemoteBoardStore()
         store.update("a") { $0.note = "x" }
@@ -567,16 +643,17 @@ func runBoardTests() {
         store.updateIfPresent("b") { $0.connected = true }
         expect(store.state(for: "b")?.connected == true, "present entries still update")
         store.retain(Set(["b"]))
-        expectEq(Array(store.all().keys).sorted(), ["b"], "labels the relay doesn't want (self / gone) are dropped")
+        expectEq(Array(store.all().keys).sorted(), ["b"], "labels the watcher doesn't want (self / gone) are dropped")
     }
 
     test("BoardClient: after its host is removed, the reader's late writes don't recreate it") {
-        let path = (testTmpDir as NSString).appendingPathComponent("d.sock")
-        let server = BoardServer(path: path, hostName: "remote-mac")
-        expect(server.start(), "server binds")
+        let server = BoardServer(path: (testTmpDir as NSString).appendingPathComponent("d.sock"), hostName: "remote-mac")
+        guard let port = server.startTCP(addresses: ["127.0.0.1"], port: 0, authorize: { _, _ in true }) else {
+            expect(false, "server binds"); return
+        }
         server.publish(rows: [makeRow(sessionId: "s7", status: "idle")])
         let store = RemoteBoardStore()
-        let client = BoardClient(host: "gone", socketPath: path, store: store)
+        let client = BoardClient(host: "gone", address: "127.0.0.1", port: port, store: store)
         client.connect()
         expect(waitUntil(3) { store.state(for: "gone")?.rows.isEmpty == false }, "snapshot stored")
         store.remove("gone")

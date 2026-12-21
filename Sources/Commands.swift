@@ -42,7 +42,7 @@ func runCommand(_ args: [String], cwd: String? = nil, ignoreExit: Bool = false, 
     return String(data: data, encoding: .utf8)
 }
 
-// The env every child process gets (runCommand, and the long-lived `rex forward` the relay keeps).
+// The env every child process gets (runCommand).
 // Strip HERDR_* from the child env: when Shepherd is launched from inside a herdr pane those
 // vars propagate into every process we spawn, and a nested herdr self-terminates. Harmless to
 // keep now that Shepherd never runs herdr itself. (Verified: herdr CLI

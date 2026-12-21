@@ -2,10 +2,12 @@ import Foundation
 
 // MARK: - Board socket IO (Rex stage 2, #39)
 //
-// BoardServer serves this Mac's board on an owner-only Unix socket; BoardClient subscribes to
-// another Mac's board through the local end of a `rex forward` (RexRelay) and keeps what it hears in
-// a RemoteBoardStore. The wire format is BoardProtocol.swift. Nothing here runs on the main thread:
-// the server owns one serial queue (all subscriber state + writes), each client one reader thread.
+// BoardServer serves this Mac's board on an owner-only Unix socket and, for the other Macs, on TCP
+// bound to this node's Tailscale addresses (TailscaleBoardEndpoint decides where, and authorizes each
+// peer). BoardClient subscribes to another Mac's board over TCP (its MagicDNS name, boardTCPPort)
+// and keeps what it hears in a RemoteBoardStore. The wire format is BoardProtocol.swift. Nothing here
+// runs on the main thread: the server owns one serial queue (all subscriber state + writes), each
+// client one reader thread.
 
 private func unixAddress(_ path: String) -> sockaddr_un? {
     var addr = sockaddr_un()
@@ -41,7 +43,8 @@ final class BoardServer {
     let hostName: String
     private let queue = DispatchQueue(label: "shepherd.board.server")
     private var listenSource: DispatchSourceRead?
-    private var subscribers: [Int32: DispatchSourceRead] = [:]
+    private var tcpSources: [DispatchSourceRead] = []
+    private var subscribers: [Int32: (source: DispatchSourceRead, tcp: Bool)] = [:]
     private var rows: [AgentRow] = []
     private var questionRecheckPending = false
     private var payload: [[String: Any]] = []
@@ -69,17 +72,77 @@ final class BoardServer {
         guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 16) == 0 else { close(fd); unlink(path); return false }
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        src.setEventHandler { [weak self] in self?.acceptPending(fd) }
+        src.setEventHandler { [weak self] in self?.acceptPending(fd, authorize: nil) }
         src.setCancelHandler { close(fd) }
         src.resume()
         listenSource = src
         return true
     }
 
+    // Listen on TCP at each address (numeric IPv4 / IPv6; a wildcard is refused — the caller passes
+    // Tailscale addresses only). port 0 = an ephemeral port, shared by every address after the
+    // first. `authorize(peerIP, peerPort)` runs off the queue for every accepted connection before
+    // anything is read; a refused peer gets one EPERM line and is closed. Returns the bound port, nil
+    // when no address could be bound.
+    func startTCP(addresses: [String], port: UInt16,
+                  authorize: @escaping (String, UInt16) -> Bool) -> UInt16? {
+        var port = port
+        var bound: UInt16?
+        for a in addresses {
+            var v4 = sockaddr_in(), v6 = sockaddr_in6()
+            let isV4 = inet_pton(AF_INET, a, &v4.sin_addr) == 1
+            guard isV4 || inet_pton(AF_INET6, a, &v6.sin6_addr) == 1 else { continue }
+            let wildcard = isV4 ? v4.sin_addr.s_addr == 0 : withUnsafeBytes(of: &v6.sin6_addr) { $0.allSatisfy { $0 == 0 } }
+            if wildcard { continue }
+            let fd = socket(isV4 ? AF_INET : AF_INET6, SOCK_STREAM, 0)
+            guard fd >= 0 else { continue }
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+            if !isV4 { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, socklen_t(MemoryLayout<Int32>.size)) }
+            let ok: Int32
+            if isV4 {
+                v4.sin_family = sa_family_t(AF_INET); v4.sin_port = port.bigEndian
+                v4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                ok = withUnsafePointer(to: &v4) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            } else {
+                v6.sin6_family = sa_family_t(AF_INET6); v6.sin6_port = port.bigEndian
+                v6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                ok = withUnsafePointer(to: &v6) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) } }
+            }
+            guard ok == 0, listen(fd, 16) == 0 else { close(fd); continue }
+            if port == 0 {   // the ephemeral port the kernel picked, for the next address and the caller
+                var ss = sockaddr_storage()
+                var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                _ = withUnsafeMutablePointer(to: &ss) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+                port = withUnsafeBytes(of: &ss) { UInt16(bigEndian: $0.load(fromByteOffset: 2, as: UInt16.self)) }
+            }
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            src.setEventHandler { [weak self] in self?.acceptPending(fd, authorize: authorize) }
+            src.setCancelHandler { close(fd) }
+            queue.sync { tcpSources.append(src) }
+            src.resume()
+            bound = port
+        }
+        return bound
+    }
+
+    // Close the TCP listeners and every TCP subscriber (Tailscale went away / its addresses changed).
+    func stopTCP() {
+        queue.sync { stopTCPOnQueue() }
+    }
+
+    private func stopTCPOnQueue() {
+        tcpSources.forEach { $0.cancel() }
+        tcpSources = []
+        for (fd, sub) in subscribers where sub.tcp { drop(fd) }
+    }
+
     func stop() {
         queue.sync {
             listenSource?.cancel()
             listenSource = nil
+            stopTCPOnQueue()
             for fd in Array(subscribers.keys) { drop(fd) }
         }
         unlink(path)
@@ -134,15 +197,30 @@ final class BoardServer {
     }
 
     private func drop(_ fd: Int32) {
-        subscribers.removeValue(forKey: fd)?.cancel()   // its cancel handler closes the fd
+        subscribers.removeValue(forKey: fd)?.source.cancel()   // its cancel handler closes the fd
     }
 
-    private func acceptPending(_ listenFD: Int32) {
+    // `authorize` nil = the Unix socket (owner-only by uid); set = a TCP listener.
+    private func acceptPending(_ listenFD: Int32, authorize: ((String, UInt16) -> Bool)?) {
         while true {
-            let fd = accept(listenFD, nil, nil)
+            var ss = sockaddr_storage()
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let fd = withUnsafeMutablePointer(to: &ss) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listenFD, $0, &len) }
+            }
             if fd < 0 { return }   // EAGAIN: drained
-            var uid: uid_t = 0, gid: gid_t = 0
-            guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { close(fd); continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST)), serv = [CChar](repeating: 0, count: Int(NI_MAXSERV))
+            if authorize != nil {
+                let named = withUnsafePointer(to: &ss) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        getnameinfo($0, len, &host, socklen_t(host.count), &serv, socklen_t(serv.count), NI_NUMERICHOST | NI_NUMERICSERV)
+                    }
+                }
+                guard named == 0 else { close(fd); continue }
+            } else {
+                var uid: uid_t = 0, gid: gid_t = 0
+                guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { close(fd); continue }
+            }
             // BSD hands the accepted socket the listener's O_NONBLOCK; this side wants blocking IO
             // (bounded by the timeouts below).
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
@@ -150,12 +228,21 @@ final class BoardServer {
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             setTimeout(fd, SO_SNDTIMEO, seconds: 2)
             setTimeout(fd, SO_RCVTIMEO, seconds: 5)
-            // The request line is read off the server queue (a slow client must not stall pushes).
-            DispatchQueue.global(qos: .utility).async { [weak self] in self?.handle(fd) }
+            // The peer check (a `tailscale whois` for TCP) and the request line run off the server
+            // queue — a slow peer must not stall pushes.
+            let peerIP = String(cString: host), peerPort = UInt16(String(cString: serv)) ?? 0
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                if let authorize, !authorize(peerIP, peerPort) {
+                    _ = writeLine(fd, boardErrorLine("EPERM"))
+                    close(fd)
+                    return
+                }
+                self?.handle(fd, tcp: authorize != nil)
+            }
         }
     }
 
-    private func handle(_ fd: Int32) {
+    private func handle(_ fd: Int32, tcp: Bool) {
         var buf = [UInt8]()
         var byte: UInt8 = 0
         while buf.count < 4096, read(fd, &byte, 1) == 1, byte != 10 { buf.append(byte) }
@@ -169,7 +256,8 @@ final class BoardServer {
                 _ = writeLine(fd, self.snapshotLine(Date()))
                 close(fd)
             case .subscribe:
-                guard writeLine(fd, self.snapshotLine(Date())) else { close(fd); return }
+                // (A TCP peer authorized while the listener was being closed isn't kept.)
+                guard !(tcp && self.tcpSources.isEmpty), writeLine(fd, self.snapshotLine(Date())) else { close(fd); return }
                 // Watch for the peer going away (EOF / error); anything it sends is ignored.
                 let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.queue)
                 src.setEventHandler { [weak self = self] in
@@ -178,7 +266,7 @@ final class BoardServer {
                     if n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EINTR)) { self?.drop(fd) }
                 }
                 src.setCancelHandler { close(fd) }
-                self.subscribers[fd] = src
+                self.subscribers[fd] = (src, tcp)
                 src.resume()
             }
         }
@@ -191,7 +279,7 @@ struct RemoteBoardState {
     var hostName: String?          // the remote's own hostname, from its snapshot
     var lastHeard: Date?           // last line of any kind (snapshot / heartbeat)
     var connected = false          // a subscription is open right now
-    var note: String?              // why there's nothing to show (relay / reachability), for the bar
+    var note: String?              // why there's nothing to show (reachability / refusal), for the bar
 }
 
 // Shared between the clients' reader threads (writers) and the main thread (reader). onChange is
@@ -219,7 +307,7 @@ final class RemoteBoardStore {
         onChange?()
     }
 
-    // For a client's reader: write only into a host the relay still holds. A reader outlives its
+    // For a client's reader: write only into a host the watcher still holds. A reader outlives its
     // host's removal by a moment (its exit, an in-flight line) and must not resurrect the section.
     func updateIfPresent(_ host: String, _ change: (inout RemoteBoardState) -> Void) {
         lock.lock()
@@ -229,7 +317,7 @@ final class RemoteBoardStore {
         if had { onChange?() }
     }
 
-    // Drop every host not in `keep` (the relay's wanted + still-unreachable labels).
+    // Drop every host not in `keep` (the watcher's wanted + still-unreachable labels).
     func retain(_ keep: Set<String>) {
         lock.lock()
         let before = states.count
@@ -247,26 +335,32 @@ final class RemoteBoardStore {
     }
 }
 
-// One subscription to a host's forwarded board socket. connect() is a no-op while one is open; a
-// drop just marks the host disconnected — the relay's 30 s tick reconnects (a fresh subscribe
-// begins with the same snapshot `list` returns). Rows are kept across a drop and dim once stale.
+// One subscription to a host's board over the tailnet. connect() is a no-op while one is open; a
+// drop marks the host disconnected and reports through onEnd (the watcher's backoff) — the 30 s tick
+// reconnects (a fresh subscribe begins with the same snapshot `list` returns). Rows are kept across
+// a drop and dim once stale.
 final class BoardClient {
-    let host: String
-    let socketPath: String
+    let host: String       // the Rex host label: the store key, and how its panes are addressed
+    let address: String    // the MagicDNS name (or IP) the board is reached at
+    let port: UInt16
     let store: RemoteBoardStore
+    // Called on the reader thread when an attempt ends: true = it heard the board (a snapshot or
+    // heartbeat), false = it never got that far (unreachable, refused, rejected).
+    var onEnd: ((Bool) -> Void)?
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var active = false
 
-    init(host: String, socketPath: String, store: RemoteBoardStore) {
+    init(host: String, address: String, port: UInt16, store: RemoteBoardStore) {
         self.host = host
-        self.socketPath = socketPath
+        self.address = address
+        self.port = port
         self.store = store
     }
 
     var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
 
-    // The host's entry is made here, by the relay's call; the reader only updates it while present.
+    // The host's entry is made here, by the watcher's call; the reader only updates it while present.
     func connect() {
         lock.lock()
         if active { lock.unlock(); return }
@@ -286,24 +380,53 @@ final class BoardClient {
         lock.unlock()
     }
 
+    // A TCP connection to address:port, every resolved address tried in turn, each bounded to 5 s
+    // (a sleeping Mac's address times out instead of hanging the reader for a minute).
+    private func open() -> Int32? {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var list: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(address, String(port), &hints, &list) == 0, let first = list else { return nil }
+        defer { freeaddrinfo(list) }
+        var ai: UnsafeMutablePointer<addrinfo>? = first
+        while let a = ai {
+            ai = a.pointee.ai_next
+            let s = socket(a.pointee.ai_family, a.pointee.ai_socktype, a.pointee.ai_protocol)
+            guard s >= 0 else { continue }
+            lock.lock(); fd = s; lock.unlock()
+            let flags = fcntl(s, F_GETFL)
+            _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
+            var ok = Darwin.connect(s, a.pointee.ai_addr, a.pointee.ai_addrlen) == 0
+            if !ok && errno == EINPROGRESS {
+                var p = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+                var err: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                ok = poll(&p, 1, 5000) == 1 && getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0
+            }
+            if ok {
+                _ = fcntl(s, F_SETFL, flags)
+                var on: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, socklen_t(MemoryLayout<Int32>.size))
+                return s
+            }
+            lock.lock(); fd = -1; lock.unlock()
+            close(s)
+        }
+        return nil
+    }
+
     private func run() {
+        var heard = false
         defer {
             lock.lock()
             if fd >= 0 { close(fd); fd = -1 }
             active = false
             lock.unlock()
             store.updateIfPresent(host) { $0.connected = false }
+            onEnd?(heard)
         }
-        guard var addr = unixAddress(socketPath) else { return }
-        let s = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard s >= 0 else { return }
-        var on: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        lock.lock(); fd = s; lock.unlock()
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard ok == 0, writeLine(s, boardLine(["proto": boardProtocolVersion, "op": "subscribe"])) else { return }
+        guard let s = open(), writeLine(s, boardLine(["proto": boardProtocolVersion, "op": "subscribe"])) else { return }
         var pending = Data()
         var chunk = [UInt8](repeating: 0, count: 65536)
         while true {
@@ -314,24 +437,32 @@ final class BoardClient {
             while let nl = pending.firstIndex(of: 10) {
                 let line = String(decoding: pending[pending.startIndex..<nl], as: UTF8.self)
                 pending.removeSubrange(pending.startIndex...nl)
-                apply(line)
+                if apply(line) { heard = true }
             }
             if pending.count > 16 << 20 { return }   // a runaway line: not our protocol
         }
     }
 
-    private func apply(_ line: String) {
-        guard let msg = parseBoardLine(line, via: host) else { return }
+    // true = the board was heard (snapshot / heartbeat).
+    private func apply(_ line: String) -> Bool {
+        guard let msg = parseBoardLine(line, via: host) else { return false }
         let now = Date()
         switch msg {
         case .snapshot(let name, _, let rows):
             store.updateIfPresent(host) {
                 $0.rows = rows; $0.hostName = name; $0.lastHeard = now; $0.connected = true; $0.note = nil
             }
+            return true
         case .heartbeat:
             store.updateIfPresent(host) { $0.lastHeard = now; $0.connected = true }
+            return true
         case .error(let code):
-            store.updateIfPresent(host) { $0.note = L("相手の Shepherd が要求を拒否（\(code)）", "the remote Shepherd refused (\(code))") }
+            store.updateIfPresent(host) {
+                $0.note = code == "EPERM"
+                    ? L("相手の Shepherd が拒否（Tailscale の同じユーザーではない）", "the remote Shepherd refused (not the same Tailscale user)")
+                    : L("相手の Shepherd が要求を拒否（\(code)）", "the remote Shepherd refused (\(code))")
+            }
+            return false
         }
     }
 }

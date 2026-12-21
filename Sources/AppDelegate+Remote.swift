@@ -1,13 +1,14 @@
 import AppKit
 
-// Rex stage 2 (#39): this Mac's board goes out on board.sock (BoardServer) and every other Mac in
-// `rex hosts` comes in through a relay (RexRelay → BoardClient → RemoteBoardStore). Remote rows get
+// Rex stage 2 (#39): this Mac's board goes out on board.sock and, to the other Macs, on TCP over
+// Tailscale (BoardServer + TailscaleBoardEndpoint); every other Mac in `rex hosts` comes in
+// directly over the tailnet (RemoteBoardWatcher → BoardClient → RemoteBoardStore). Remote rows get
 // one collapsible section per host, below the local sessions board — never mixed into the local
 // repo columns. They can be displayed, clicked (`rex -S <host> focus`) and replied to
 // (`rex -S <host> send`); everything that needs the session's own pid / cwd / terminal is off.
 extension AppDelegate {
-    // Launch: serve, relay, and repaint on whatever the clients hear. Fixture mode (the demo board /
-    // SHEPHERD_DUMP) neither serves nor relays — the demo must not publish to, or show, real Macs.
+    // Launch: serve, watch, and repaint on whatever the clients hear. Fixture mode (the demo board /
+    // SHEPHERD_DUMP) neither serves nor watches — the demo must not publish to, or show, real Macs.
     func startRemoteBoards() {
         RemoteBoardStore.shared.onChange = { [weak self] in
             DispatchQueue.main.async { self?.scheduleRemoteRebuild() }
@@ -17,20 +18,26 @@ extension AppDelegate {
         let host = gethostname(&name, name.count) == 0 ? String(cString: name) : "unknown"
         let server = BoardServer(path: (shepherdSupportDir as NSString).appendingPathComponent("board.sock"),
                                  hostName: host)
-        if server.start() {
-            boardServer = server
-        } else {
+        if !server.start() {
             FileHandle.standardError.write("board: couldn't serve \(server.path)\n".data(using: .utf8)!)
         }
-        if rexBin != nil {
-            rexRelay = RexRelay(store: .shared,
-                                socketDir: (shepherdSupportDir as NSString).appendingPathComponent("remote"))
-            rexRelay?.tick()
-        }
+        boardServer = server   // published to either way: the Tailscale listener needs no unix socket
+        tailscaleEndpoint = TailscaleBoardEndpoint(server: server)
+        // The rex-forward relay's local sockets (an earlier build of stage 2) are gone for good.
+        try? FileManager.default.removeItem(atPath: (shepherdSupportDir as NSString).appendingPathComponent("remote"))
+        if rexBin != nil { remoteWatcher = RemoteBoardWatcher(store: .shared) }
+        tickRemoteBoards()
+    }
+
+    // Launch + the 30 s fallback timer: keep the Tailscale listener in step and (re)connect to the
+    // other Macs. Both do their work off the main thread.
+    func tickRemoteBoards() {
+        tailscaleEndpoint?.tick()
+        remoteWatcher?.tick()
     }
 
     func stopRemoteBoards() {
-        rexRelay?.stopAll()
+        remoteWatcher?.stopAll()
         boardServer?.stop()
     }
 
@@ -86,8 +93,8 @@ extension AppDelegate {
             let collapsed = remoteHostsCollapsed.contains(host)
             let toggle = badge("\(host) — \(rows.count)", symbol: collapsed ? "chevron.right" : "chevron.down",
                                fg: Cat.subtext, bg: .clear,
-                               tip: L("\(host)（Rex 経由の別の Mac）のセッションを開閉",
-                                      "collapse / expand the sessions on \(host) (another Mac, via Rex)")) { [weak self] in
+                               tip: L("\(host)（Tailscale 経由の別の Mac）のセッションを開閉",
+                                      "collapse / expand the sessions on \(host) (another Mac, over Tailscale)")) { [weak self] in
                 self?.toggleRemoteHost(host)
             }
             var accessories: [NSView] = []
