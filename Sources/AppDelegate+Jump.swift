@@ -14,6 +14,8 @@ extension AppDelegate {
             jumpToZellij(zs, paneId: row.zellijPaneId)
         } else if row.backend == .vscode {
             jumpToVSCode(row)
+        } else if row.backend == .rex, let pane = row.rexPane {
+            jumpToRex(pane)
         } else if row.isBackground {
             attachBackground(row)
         }
@@ -42,6 +44,30 @@ extension AppDelegate {
                 DispatchQueue.main.async {
                     self.flashHint(L("\(editorDisplayName(bundleId)) を開けませんでした（アプリが見つかりません）",
                                      "couldn't open \(editorDisplayName(bundleId)) — is it installed?"))
+                }
+            }
+        }
+    }
+
+    // Jump to a session in a Rex pane (2026-12-20): focus the block server-side, ask the local
+    // Rex.app to show its session/tab (best-effort — needs the app's Remote Control; see
+    // rexFocusPane), then raise Rex.app. Same cooperative-activation yield as the VS Code jump.
+    func jumpToRex(_ pane: RexPane) {
+        if replyPopover != nil { closeReply(); return }
+        if repoPickerPopover != nil { closeRepoPicker(); return }
+        if dropPopover != nil { dropPopover?.close(); return }
+        let bundleId = "com.superlogical.rex"
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: bundleId)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let focused = rexFocusPane(pane)
+            let opened = runCommand(["/usr/bin/open", "-b", bundleId]) != nil
+            self.activateLog("rex jump block=\(pane.blockId) window=\(pane.windowId ?? "-") server=\(pane.server ?? "-") focus=\(focused ? "ok" : "failed") open=\(opened ? "ok" : "failed")")
+            if !focused {
+                DispatchQueue.main.async {
+                    self.flashHint(L("Rex のペインにフォーカスできませんでした（ペインが閉じられたか、rex が見つかりません）",
+                                     "couldn't focus the Rex pane — closed, or rex not found"))
                 }
             }
         }

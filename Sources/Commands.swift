@@ -15,7 +15,12 @@ func runCommand(_ args: [String], cwd: String? = nil, ignoreExit: Bool = false, 
     // vars propagate into every process we spawn, and a nested herdr self-terminates. Harmless to
     // keep now that Shepherd never runs herdr itself. (Verified: herdr CLI
     // subcommands still work with all HERDR_* removed — they fall back to the default socket.)
-    var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("HERDR_") }
+    // Likewise REX_BLOCK / REX_SESSION / REX_CLIENT: rex scopes an unqualified command to the
+    // caller's own pane/session/client, so a Shepherd launched from a Rex pane would see only that
+    // pane's session (e.g. `rex block ls`). REX_SERVER stays — rexCommand overrides it per pane.
+    var env = ProcessInfo.processInfo.environment.filter {
+        !$0.key.hasPrefix("HERDR_") && !["REX_BLOCK", "REX_SESSION", "REX_CLIENT"].contains($0.key)
+    }
     env["GH_PROMPT_DISABLED"] = "1"
     env["GH_NO_UPDATE_NOTIFIER"] = "1"
     for (k, v) in extraEnv { env[k] = v }   // e.g. ZELLIJ_SESSION_NAME to target a specific session
@@ -165,6 +170,111 @@ func processTable() -> [Int32: (ppid: Int32, comm: String)] {
         table[pid] = (ppid, String(cols[2]))
     }
     return table
+}
+
+// MARK: - Rex (2026-12-20)
+
+// Run the rex CLI against a pane's own server. REX_SERVER (the pane's env value) is how rex picks a
+// server — passed explicitly so a Shepherd launched from some other Rex pane (whose REX_SERVER we'd
+// inherit) can't redirect it. --autostart=false: rex otherwise starts a server on its personal
+// socket when none is running, and a board refresh must never spawn one.
+@discardableResult
+func rexCommand(_ args: [String], server: String?, timeout: TimeInterval = 10) -> String? {
+    guard let rex = rexBin else { return nil }
+    return runCommand([rex, "--autostart=false"] + args,
+                      extraEnv: server.map { ["REX_SERVER": $0] } ?? [:], timeout: timeout)
+}
+
+// Stale-while-error merge for the per-session live-block listing. `listed` holds only the sessions
+// whose `rex block ls -s` succeeded (a missing key = that call failed); those replace the cache,
+// failed ones reuse their cached blocks (so a transient failure doesn't flip the session's rows
+// from .rex to .other), and sessions absent from `sessions` (the successful `rex ls`) are dropped. Fresh entries win over
+// cached ones for the same block id.
+func mergeRexSessionBlocks(cached: [String: [String: String?]], sessions: [String],
+                           listed: [String: [String: String?]])
+    -> (live: [String: String?], cache: [String: [String: String?]]) {
+    var cache: [String: [String: String?]] = [:]
+    var live: [String: String?] = [:]
+    // Cached fallbacks first, fresh listings after with overwrite: a block that moved sessions
+    // (its old session's listing failed) must resolve to the fresh entry, not the stale one.
+    for fresh in [false, true] {
+        for session in sessions where (listed[session] != nil) == fresh {
+            guard let blocks = listed[session] ?? cached[session] else { continue }
+            cache[session] = blocks
+            live.merge(blocks) { _, new in new }
+        }
+    }
+    return (live, cache)
+}
+
+// `rex ls --json` (`{"sessions":[{session_id, label}]}`) → every session id. `rex block ls --json`
+// lists exactly one session (needs `-s`), so the live-block set is built per session from this.
+// nil = rex unavailable / unparseable.
+func parseRexSessions(_ out: String) -> [String]? {
+    guard let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let sessions = obj["sessions"] as? [[String: Any]] else { return nil }
+    return sessions.compactMap { $0["session_id"] as? String }
+}
+
+// `rex block ls -s <session> --json` → every live block id → its window id (nil for a block with no window).
+// nil = rex unavailable / unparseable, which callers treat as "no block is live".
+func parseRexBlocks(_ out: String) -> [String: String?]? {
+    guard let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let blocks = obj["blocks"] as? [[String: Any]] else { return nil }
+    var result: [String: String?] = [:]
+    for b in blocks {
+        if let id = b["block_id"] as? String { result[id] = b["window_id"] as? String }
+    }
+    return result
+}
+
+// The Rex.app client running on THIS Mac in `rex client ls --json`: an app (not the CLI, not a
+// bare connection) over the local unix socket as our own uid — a remote app (tailscale) shares the
+// session but isn't the screen in front of the user.
+func rexLocalAppClient(_ out: String, uid: Int) -> String? {
+    guard let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let clients = obj["clients"] as? [[String: Any]] else { return nil }
+    return clients.first { c in
+        let info = c["info"] as? [String: Any], principal = c["principal"] as? [String: Any]
+        return info?["kind"] as? String == "app" && principal?["kind"] as? String == "peer"
+            && principal?["transport"] as? String == "unix" && principal?["uid"] as? Int == uid
+    }?["client_id"] as? String
+}
+
+// Focus a Rex pane and bring its tab up on this Mac's Rex.app. `rex focus` changes the server-side
+// focus (shared by every connected client — user-approved). The local app's view only follows via
+// a client action, `session.select`, which needs the app's Remote Control enabled; with it off
+// the action errors, so it is best-effort and its failure is ignored. Call off the main thread.
+// Returns whether the focus itself succeeded.
+@discardableResult
+func rexFocusPane(_ pane: RexPane) -> Bool {
+    let focused = rexCommand(["focus", pane.blockId], server: pane.server) != nil
+    // A pane's full block id also names the session that holds it (rex skill), so this one call
+    // finds the session even after its tab moved.
+    if let out = rexCommand(["session", "inspect", pane.blockId, "--json"], server: pane.server),
+       let d = out.data(using: .utf8),
+       let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+       let session = obj["session_id"] as? String,
+       let client = rexCommand(["client", "ls", "--json"], server: pane.server)
+           .flatMap({ rexLocalAppClient($0, uid: Int(getuid())) }) {
+        var action = ["-C", client, "do", "session.select", "session_id=\(session)"]
+        if let w = pane.windowId { action.append("window_id=\(w)") }
+        rexCommand(action, server: pane.server)
+    }
+    return focused
+}
+
+// Type text (+ Enter) into a Rex pane. `--` keeps a reply starting with "-" from parsing as a flag.
+// Call off the main thread.
+func sendToRexPane(_ pane: RexPane, text: String, enter: Bool = true) -> Bool {
+    if !text.isEmpty, rexCommand(["send", "-b", pane.blockId, "--", text], server: pane.server) == nil {
+        return false
+    }
+    if enter, rexCommand(["send-key", "-b", pane.blockId, "enter"], server: pane.server) == nil { return false }
+    return true
 }
 
 // MARK: - zellij send path (matrix B1)

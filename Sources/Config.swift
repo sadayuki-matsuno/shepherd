@@ -40,6 +40,19 @@ let zellijBin: String? = {
     return firstExisting(["/opt/homebrew/bin/zellij", "/usr/local/bin/zellij", "/usr/bin/zellij"])
 }()
 
+// Rex CLI (2026-12-20). It ships inside the Rex Server app bundle (a path with spaces) and the
+// installer puts that directory on the login shell's PATH — which a GUI app doesn't get, so the
+// PATH lookup only helps when Shepherd was launched from a shell; the bundle path is the real one.
+let rexBin: String? = {
+    if let p = defaults.string(forKey: "rexPath") { return p.isEmpty ? nil : p }
+    let path = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+        .map { ($0 as NSString).appendingPathComponent("rex") }
+    return firstExisting(path + [
+        (NSHomeDirectory() as NSString).appendingPathComponent(
+            "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"),
+        "/opt/homebrew/bin/rex", "/usr/local/bin/rex"])
+}()
+
 let terminalApp: String = defaults.string(forKey: "terminalApp")
     ?? (FileManager.default.fileExists(atPath: "/Applications/Ghostty.app") ? "Ghostty" : "Terminal")
 

@@ -8,10 +8,15 @@ import Foundation
 //     CLI's 5s cache, with `waiting` + why (SessionsRegistry).
 //   • the cc-daemon control socket — for background workers: their real state, what they're doing
 //     this turn (`detail`), and what a blocked one needs to be told (DaemonControl).
-//   • the session's own process env, via `ps` — where it lives (zellij session + pane) and who
+//   • the session's own process env, via `ps` — where it lives (zellij session + pane, Rex pane) and who
 //     spawned it. One `ps` for every row.
 // Everything else (model, context %, deliverable links, title, subagents, API errors) comes out of
 // the transcript. Each source is additive: any of them can be missing and the board degrades.
+// Last good per-session Rex block listings, keyed by REX_SERVER ("" = default) then session id.
+// Own lock: fetchAgents may already hold factsLock (non-recursive); subprocess IO stays outside it.
+private var rexBlocksCache: [String: [String: [String: String?]]] = [:]
+private let rexBlocksCacheLock = NSLock()
+
 func fetchAgents() -> [AgentRow] {
     var claudeEntries: [ClaudeAgentEntry] = []
     let probe = DispatchGroup()
@@ -75,13 +80,54 @@ func fetchAgents() -> [AgentRow] {
         projectsDirLock.unlock()
     }
 
-    // Ancestry snapshot, fetched once per refresh and only when some session carries BOTH
-    // TERM_PROGRAM=vscode and zellij vars — the one combination env facts can't classify alone
-    // (a VSCode cold-started from a zellij pane leaks ZELLIJ_* into its terminals; measured
-    // 2026-07-11, see resolveBackend).
+    // Ancestry snapshot, fetched once per refresh and only when some session carries zellij vars
+    // alongside TERM_PROGRAM=vscode or REX_BLOCK — the combinations env facts can't classify alone
+    // (a VSCode / Rex cold-started from a zellij pane leaks ZELLIJ_* into its terminals, while zellij
+    // can genuinely run inside either; measured 2026-07-11, see resolveBackend).
     let ancestryTable: [Int32: (ppid: Int32, comm: String)] =
-        envs.values.contains(where: { $0["TERM_PROGRAM"] == "vscode" && $0["ZELLIJ_SESSION_NAME"] != nil })
-        ? processTable() : [:]
+        envs.values.contains(where: {
+            $0["ZELLIJ_SESSION_NAME"] != nil && ($0["TERM_PROGRAM"] == "vscode" || $0["REX_BLOCK"] != nil)
+        }) ? processTable() : [:]
+
+    // Live Rex blocks, per distinct REX_SERVER per refresh (`rex ls` for the sessions, then one
+    // `rex block ls -s` per session — it lists exactly one session, run in parallel with a short
+    // timeout so a wedged server costs ~one timeout, not N), and only when some session carries
+    // REX_BLOCK. A pane's REX_BLOCK is inherited by anything started from it, so only a block its
+    // server lists right now counts as a home (resolveBackend). A session whose listing fails
+    // reuses its last good blocks (mergeRexSessionBlocks). If `rex ls` itself fails the server is
+    // treated as down — no entries, cache for it dropped — because a down server really has no
+    // live blocks; reusing the cache would keep rows on a dead pane.
+    // (A `let`: the concurrent row builders below read it.)
+    let rexBlocks: [String: String?] = {
+        var live: [String: String?] = [:]
+        let servers = Set(envs.values.compactMap { $0["REX_BLOCK"] != nil ? ($0["REX_SERVER"] ?? "") : nil })
+        // Servers no row references any more can't be re-validated; drop their cache so a long-dead
+        // block can't resurrect when the server shows up again.
+        rexBlocksCacheLock.lock()
+        rexBlocksCache = rexBlocksCache.filter { servers.contains($0.key) }
+        rexBlocksCacheLock.unlock()
+        for server in servers {
+            let serverArg = server.isEmpty ? nil : server
+            guard let out = rexCommand(["ls", "--json"], server: serverArg, timeout: 5),
+                  let sessions = parseRexSessions(out) else {
+                rexBlocksCacheLock.lock(); rexBlocksCache[server] = nil; rexBlocksCacheLock.unlock()
+                continue
+            }
+            var listed: [String: [String: String?]] = [:]
+            let listedLock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: sessions.count) { i in
+                guard let out = rexCommand(["block", "ls", "-s", sessions[i], "--json"], server: serverArg, timeout: 5),
+                      let blocks = parseRexBlocks(out) else { return }
+                listedLock.lock(); listed[sessions[i]] = blocks; listedLock.unlock()
+            }
+            rexBlocksCacheLock.lock()
+            let merged = mergeRexSessionBlocks(cached: rexBlocksCache[server] ?? [:], sessions: sessions, listed: listed)
+            rexBlocksCache[server] = merged.cache
+            rexBlocksCacheLock.unlock()
+            live.merge(merged.live) { a, _ in a }
+        }
+        return live
+    }()
 
     func buildRow(_ e: ClaudeAgentEntry) -> AgentRow {
         let cwd = e.cwd
@@ -94,7 +140,8 @@ func fetchAgents() -> [AgentRow] {
             zellijSession: env.zellijSession, termProgram: env.termProgram,
             underZellij: ancestryTable.isEmpty ? nil
                 : e.pid.map { zellijDescendant(pid: $0, table: ancestryTable) },
-            entrypoint: reg?.entrypoint)
+            entrypoint: reg?.entrypoint,
+            rexBlockLive: env.rexBlock.map { rexBlocks[$0] != nil } ?? false)
         // The zellij vars a non-zellij verdict leaves behind are the rejected leak — a pane the
         // session doesn't live in. Cleared here so sendable/jump/capture never target it.
         let zellijSession = backend == .zellij ? env.zellijSession : nil
@@ -208,7 +255,10 @@ func fetchAgents() -> [AgentRow] {
                         configDir: env.configDir ?? reg?.configDir,
                         effort: ctx.effort, fastMode: ctx.fast,
                         shellRunning: marks.shell, monitors: marks.monitors,
-                        contextWindowTokens: ctx.window)
+                        contextWindowTokens: ctx.window,
+                        rexPane: backend == .rex ? env.rexBlock.map {
+                            RexPane(server: env.rexServer, blockId: $0, windowId: rexBlocks[$0] ?? nil)
+                        } : nil)
     }
 
     // Each row's facts are dominated by subprocess / file IO, so build rows concurrently — wall-clock

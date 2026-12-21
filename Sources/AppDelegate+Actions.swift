@@ -173,10 +173,11 @@ extension AppDelegate {
 
     // Deliver text (+ optional Enter) to a row's zellij session — single-pane via the focused-pane
     // fast path (works even detached), else targeted at the row's own pane id (multi-pane, needs an
-    // attached client). Must run off the main thread. Returns false when the send was refused so
-    // the caller can hint.
+    // attached client) — or to its Rex pane (`rex send -b`, no focus needed). Must run off the main
+    // thread. Returns false when the send was refused so the caller can hint.
     @discardableResult
     func deliverText(_ text: String, to row: AgentRow, enter: Bool = true) -> Bool {
+        if row.backend == .rex, let pane = row.rexPane { return sendToRexPane(pane, text: text, enter: enter) }
         if row.backend == .zellij, let zs = row.zellijSession {
             if row.zellijSendable, sendToZellij(zs, text: text, enter: enter) { return true }
             if let paneId = row.zellijPaneId { return sendToZellijPane(zs, paneId: paneId, text: text, enter: enter) }
@@ -185,8 +186,13 @@ extension AppDelegate {
         return false
     }
 
-    // The zellij "couldn't send" reason, for the hint line.
-    func zellijBlockedHint() {
+    // The "couldn't send" reason, for the hint line.
+    func sendFailedHint(_ row: AgentRow) {
+        if row.backend == .rex {
+            flashHint(L("送信できません — Rex のペインに届きませんでした（ペインが閉じられたか、rex が見つかりません）",
+                        "couldn't send — the Rex pane didn't take it (closed, or rex not found)"))
+            return
+        }
         flashHint(L("送信できません — 複数ペインの zellij は attach 中のみ送信可（カードをクリックして開いてから再試行）",
                     "couldn't send — a multi-pane zellij session needs an attached client (open it first, then retry)"))
     }
@@ -201,7 +207,7 @@ extension AppDelegate {
             if !ok {
                 DispatchQueue.main.async {
                     self.remoteEnabledSessions.remove(row.sessionId)
-                    self.zellijBlockedHint()
+                    self.sendFailedHint(row)
                     self.rebuild(rows: self.lastRows)
                 }
             }
@@ -332,7 +338,7 @@ extension AppDelegate {
             if !message.isEmpty { text += " " + message }
             let ok = self.deliverText(text, to: row)
             DispatchQueue.main.async {
-                if !ok { self.zellijBlockedHint() }
+                if !ok { self.sendFailedHint(row) }
                 self.refresh()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                     if self.dropSentSession == row.sessionId {

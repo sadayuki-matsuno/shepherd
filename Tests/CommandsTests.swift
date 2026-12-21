@@ -292,4 +292,84 @@ func runCommandsTests() {
         expectEq(zellijFocusedPaneId(fromListClients: "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n2 plugin_5 -"),
                  "plugin_5", "a plugin pane passes through unstripped (never matches a terminal target)")
     }
+
+    test("parseRexBlocks: block ls --json → live block id → window id (measured 2026-12-20)") {
+        let json = """
+        {"blocks":[{"block_id":"block:a","label":"shell","window_id":"window:1","owner":"client:x"},
+                   {"block_id":"block:b","label":"shell","window_id":"window:2"},
+                   {"block_id":"block:c","label":"floating"}]}
+        """
+        let blocks = parseRexBlocks(json)
+        expectEq(blocks?["block:a"], "window:1")
+        expectEq(blocks?["block:b"], "window:2")
+        expect(blocks?.keys.contains("block:c") == true, "a block without a window is still live")
+        expectEq(parseRexBlocks("{\"blocks\":[]}")?.count, 0, "no blocks is an answer, not a failure")
+        expectNil(parseRexBlocks("not json"), "unparseable → nil (rex unavailable)")
+        expectNil(parseRexBlocks("{\"other\":1}"), "unknown shape → nil")
+    }
+
+    test("parseRexSessions: ls --json → session ids (measured 2026-12-21)") {
+        let json = """
+        {"sessions":[{"session_id":"session:01a28435-7e61-7c54-9f9a-9e2e6eb4aaa9","label":"rolling-cliff"},
+                     {"session_id":"session:b","label":"other"},
+                     {"label":"no id"}]}
+        """
+        expectEq(parseRexSessions(json), ["session:01a28435-7e61-7c54-9f9a-9e2e6eb4aaa9", "session:b"])
+        expectEq(parseRexSessions("{\"sessions\":[]}"), [], "no sessions is an answer, not a failure")
+        expectNil(parseRexSessions("not json"), "unparseable → nil (rex unavailable)")
+        expectNil(parseRexSessions("{\"other\":1}"), "unknown shape → nil")
+    }
+
+    test("mergeRexSessionBlocks: a failed session keeps its cached blocks; gone sessions drop") {
+        let cached: [String: [String: String?]] = [
+            "s1": ["block:a": "window:1"],
+            "s2": ["block:b": "window:2"],
+            "gone": ["block:z": nil],
+        ]
+        // s1 listed fresh (block:a closed, block:c opened), s2 failed (nil), "gone" not in rex ls,
+        // s3 is new and listed.
+        let merged = mergeRexSessionBlocks(
+            cached: cached, sessions: ["s1", "s2", "s3"],
+            listed: ["s1": ["block:c": "window:3"], "s3": ["block:d": nil]])
+        expectEq(merged.cache["s1"]?.keys.sorted(), ["block:c"], "fresh listing replaces the cache")
+        expectEq(merged.cache["s2"]?["block:b"], "window:2", "failed listing reuses the cached blocks")
+        expectNil(merged.cache["gone"], "session absent from rex ls is dropped")
+        expect(merged.cache["s3"]?.keys.contains("block:d") == true, "new session is cached")
+        expectEq(merged.live.keys.sorted(), ["block:b", "block:c", "block:d"], "live = union")
+        expectEq(merged.live["block:b"], "window:2")
+    }
+
+    test("mergeRexSessionBlocks: failed session with no cache contributes nothing; empty listing is an answer") {
+        let merged = mergeRexSessionBlocks(
+            cached: ["s2": ["block:old": nil]], sessions: ["s1", "s2", "s3"],
+            listed: ["s2": [:]])
+        expectEq(merged.live.count, 0, "s1/s3 failed with no cache; s2 listed empty overrides its cache")
+        expectNil(merged.cache["s1"], "no entry invented for a never-listed session")
+        expectEq(merged.cache["s2"]?.count, 0)
+    }
+
+    test("mergeRexSessionBlocks: a fresh listing beats a cached fallback for the same block, in any session order") {
+        // The pane's tab moved sA -> sB; sA's listing failed (cache still says window:old).
+        let cached: [String: [String: String?]] = ["sA": ["block:m": "window:old"]]
+        let listed: [String: [String: String?]] = ["sB": ["block:m": "window:new"]]
+        for order in [["sA", "sB"], ["sB", "sA"]] {
+            let merged = mergeRexSessionBlocks(cached: cached, sessions: order, listed: listed)
+            expectEq(merged.live["block:m"], "window:new", "fresh wins, order \(order)")
+        }
+    }
+
+    test("rexLocalAppClient: the app client on this Mac, not a remote one or a CLI") {
+        let json = """
+        {"clients":[
+          {"client_id":"client:cli","info":{"kind":"cli"},"principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:remote","info":{"kind":"app"},"principal":{"kind":"tailscale","transport":"tailscale"}},
+          {"client_id":"client:bare","principal":{"kind":"peer","transport":"unix","uid":501}},
+          {"client_id":"client:other-user","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","uid":502}},
+          {"client_id":"client:local","info":{"kind":"app"},"principal":{"kind":"peer","transport":"unix","uid":501}}
+        ]}
+        """
+        expectEq(rexLocalAppClient(json, uid: 501), "client:local")
+        expectNil(rexLocalAppClient(json, uid: 999), "no app of ours connected → nil")
+        expectNil(rexLocalAppClient("garbage", uid: 501))
+    }
 }

@@ -552,6 +552,80 @@ func runModelsTests() {
                "a normal REPL in a pane keeps its zellij verdict")
     }
 
+    test("envFacts: a Rex pane's block and server ride along, but never for a background worker") {
+        // Measured 2026-12-20: a claude in a Rex pane carries these three (ps -wwEp).
+        let env = ["REX_BLOCK": "block:01a28213-e96f-7480-a95e-82cc0c4171b1",
+                   "REX_SERVER": "unix:///Users/me/Library/Application%20Support/rex/server.sock",
+                   "TERM_PROGRAM": "rex"]
+        let interactive = envFacts(env, isBackground: false)
+        expectEq(interactive.rexBlock, "block:01a28213-e96f-7480-a95e-82cc0c4171b1")
+        expectEq(interactive.rexServer, "unix:///Users/me/Library/Application%20Support/rex/server.sock")
+        expectEq(interactive.termProgram, "rex")
+        let worker = envFacts(env, isBackground: true)
+        expectNil(worker.rexBlock, "a worker carries the daemon's env — the spawner's pane, not its own")
+        expectNil(worker.rexServer)
+        expectNil(envFacts(["REX_BLOCK": ""], isBackground: false).rexBlock, "empty is absent")
+    }
+
+    test("resolveBackend: a live Rex block is a rex row; leaks and nesting resolve like zellij's") {
+        expect(resolveBackend(zellijSession: nil, termProgram: "rex", rexBlockLive: true) == .rex,
+               "a claude in a live Rex pane")
+        expect(resolveBackend(zellijSession: nil, termProgram: "rex", rexBlockLive: false) == .other,
+               "a block the server no longer lists (or rex unavailable) is not a home to jump to")
+        // zellij running inside a Rex pane: the pane's claude carries both sets of vars.
+        expect(resolveBackend(zellijSession: "cactus", termProgram: "rex", underZellij: true,
+                              rexBlockLive: true) == .zellij,
+               "zellij inside a Rex pane — the nearer multiplexer (zellij) owns the session")
+        expect(resolveBackend(zellijSession: "cactus", termProgram: "rex", underZellij: nil,
+                              rexBlockLive: true) == .zellij,
+               "unknown ancestry keeps the pre-Rex zellij verdict")
+        expect(resolveBackend(zellijSession: "cactus", termProgram: "rex", underZellij: false,
+                              rexBlockLive: true) == .rex,
+               "a Rex cold-started from a zellij pane leaks ZELLIJ_* — not a zellij descendant → rex")
+        expect(resolveBackend(zellijSession: "cactus", termProgram: "rex", underZellij: false,
+                              rexBlockLive: false) == .zellij,
+               "without a live block the zellij vars are all there is")
+        // A VS Code cold-started from a Rex pane inherits REX_BLOCK — TERM_PROGRAM=vscode wins.
+        expect(resolveBackend(zellijSession: nil, termProgram: "vscode", rexBlockLive: true) == .vscode,
+               "a leaked REX_BLOCK must not route a VS Code terminal's session at a Rex pane")
+        // REX_BLOCK is inherited by anything started in a Rex pane while that pane stays live, so
+        // only TERM_PROGRAM=rex (set on every claude directly in a Rex pane, measured 2026-12-20)
+        // proves the session IS the pane — otherwise `rex send -b` types into a stranger.
+        expect(resolveBackend(zellijSession: nil, termProgram: "tmux", rexBlockLive: true) == .other,
+               "tmux started inside a Rex pane — the block is live but belongs to the tmux client")
+        expect(resolveBackend(zellijSession: nil, termProgram: "ghostty", rexBlockLive: true) == .other,
+               "a terminal app launched from a Rex pane is that terminal's session, not the pane's")
+        expect(resolveBackend(zellijSession: nil, termProgram: nil, rexBlockLive: true) == .other,
+               "no TERM_PROGRAM → no proof the session lives in the pane")
+        expect(resolveBackend(zellijSession: "cactus", termProgram: "ghostty", underZellij: false,
+                              rexBlockLive: true) == .zellij,
+               "leaked zellij vars only lose to a live block when TERM_PROGRAM says rex")
+        expect(resolveBackend(zellijSession: nil, termProgram: "rex", entrypoint: "claude-vscode",
+                              rexBlockLive: true) == .vscode,
+               "the extension-panel entrypoint still outranks every env fact")
+    }
+
+    test("claudeAgentRow: a Rex session is a jumpable, sendable card carrying its pane") {
+        let e = parseClaudeAgents(claudeAgentsFixture)[0]   // an interactive session
+        let env = EnvFacts(termProgram: "rex", rexBlock: "block:b1", rexServer: "unix:///tmp/rex.sock")
+        let row = claudeAgentRow(e, updatedAt: nil, env: env, rexBlocks: ["block:b1": "window:w1"])
+        expect(row.backend == .rex, "a live block → a rex row")
+        expectEq(row.rexPane, RexPane(server: "unix:///tmp/rex.sock", blockId: "block:b1", windowId: "window:w1"))
+        expect(row.sendable, "rex send targets the block directly — any layout, no focus needed")
+        expect(row.replyable, "so the reply popover can answer through the pane")
+        expectEq(row.runtime, "Rex")
+        let dead = claudeAgentRow(e, updatedAt: nil, env: env, rexBlocks: [:])
+        expect(dead.backend == .other, "a block the server doesn't list is not live")
+        expectNil(dead.rexPane, "and keeps no pane to target")
+        expect(!dead.sendable, "nothing to send to")
+        let leaked = claudeAgentRow(e, updatedAt: nil,
+                                    env: EnvFacts(termProgram: "vscode", bundleId: "com.microsoft.VSCode",
+                                                  rexBlock: "block:b1"),
+                                    rexBlocks: ["block:b1": "window:w1"])
+        expect(leaked.backend == .vscode, "a VS Code terminal with a leaked REX_BLOCK stays vscode")
+        expectNil(leaked.rexPane, "and drops the leaked pane with the verdict")
+    }
+
     test("zellijDescendant: the ancestor walk tells a pane's claude from a VSCode terminal's") {
         // pid 1 launchd; 10 zellij server; 11 fish (pane); 12 claude-in-pane;
         // 20 Electron (VSCode); 21 Code Helper; 22 zsh; 23 claude-in-vscode.
@@ -669,6 +743,8 @@ func runModelsTests() {
         expectEq(label(backend: .zellij, term: "ghostty"), "zellij",
                  "the multiplexer is the home, not the host terminal it passes through")
         expectEq(label(backend: .vscode, term: "vscode", editor: "com.microsoft.VSCode"), "VS Code")
+        expectEq(label(backend: .rex, term: "rex"), "Rex")
+        expectEq(label(term: "rex"), "Rex", "a Rex pane whose block isn't live still names its terminal")
         expectEq(label(backend: .vscode, term: "vscode", editor: "com.todesktop.230313mzl4w4u92"), "Cursor")
         expectEq(label(term: "ghostty"), "Ghostty", "a bare terminal names the terminal app")
         expectNil(label(), "no fact at all → no chip, not a guess")
@@ -1456,6 +1532,7 @@ func runModelsTests() {
         expectNil(lockGlyph(for: "someFutureMode"), "unknown mode keeps the text-chip fallback")
         expect(lockGlyph(for: "auto") != nil, "auto is a known mode → no fallback AUTO pill")
         expectEq(runtimeGlyph(backend: .zellij, runtime: "zellij"), "square.split.2x1")
+        expectEq(runtimeGlyph(backend: .rex, runtime: "Rex"), "rectangle.split.3x1")
         expectEq(runtimeGlyph(backend: .vscode, runtime: "VS Code"), "chevron.left.forwardslash.chevron.right")
         expectEq(runtimeGlyph(backend: .other, runtime: "claude -p"), "terminal")
         expectEq(runtimeGlyph(backend: .other, runtime: "Ghostty"), "apple.terminal")
