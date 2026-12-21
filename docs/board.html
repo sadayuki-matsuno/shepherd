@@ -187,7 +187,7 @@
       with that Mac's sessions in the same repo columns and cards you already know. Nothing to configure,
       but Shepherd has to be running on the other Mac too, and both Macs must be on the same Tailscale
       tailnet, signed in as the same Tailscale user, with the Tailscale CLI available. Each Shepherd serves
-      its own board read-only on TCP port <code>47619</code>, bound to its Tailscale addresses only, and writes
+      its own board on TCP port <code>47619</code>, bound to its Tailscale addresses only, and writes
       the addresses it is listening on to <code>~/Library/Application Support/Shepherd/board-endpoint.json</code>.
       This Mac fetches that file over Rex (<code>rex -S &lt;host&gt; cp</code>) and connects to those
       addresses — not to the host's Rex endpoint, which is the Rex server's own Tailscale node and doesn't
@@ -203,7 +203,7 @@
       盤面の下にホストごとの折りたたみセクション — <span class="chip-demo">⌄ ma2no-mac-studio — 3</span> — が
       できます。中身は見慣れたリポジトリ列とカードそのままです。設定は不要ですが、相手の Mac でも Shepherd が
       動いていて、両方の Mac が同じ Tailscale の tailnet に同じ Tailscale ユーザーでログインし、Tailscale の
-      CLI が使える必要があります。各 Shepherd は自分の盤面を TCP ポート <code>47619</code> で読み取り専用で
+      CLI が使える必要があります。各 Shepherd は自分の盤面を TCP ポート <code>47619</code> で
       公開し（待ち受けるのは自分の Tailscale アドレスだけ）、待ち受けているアドレスを
       <code>~/Library/Application Support/Shepherd/board-endpoint.json</code> に書きます。この Mac はその
       ファイルを Rex 経由（<code>rex -S &lt;ホスト&gt; cp</code>）で読み、書かれたアドレスに接続します — Rex の
@@ -222,6 +222,35 @@
       <li><strong>できること</strong> — カードを読む、クリックする（その Mac のペインに <code>rex focus</code> でフォーカスし、この Mac の Rex を前面に出す）、応答待ちのセッションに回答する（回答は <code>rex send</code> で届きます）。開いたり回答したりできるのは、その Mac の Rex のペインで動くセッションだけで、それ以外は表示のみです。停止・終了・撮影して送る・遠隔操作・ファイルのドロップはセッション自身のプロセスや画面が必要なため、別の Mac のカードには出ません。</li>
       <li><strong>鮮度</strong> — 相手の盤面が変わると即座に届きます。90秒間なにも届かない（相手がスリープ中・回線が切れた）とそのホストのカードが減光し、バーに最終受信時刻が出ます。再接続は自動です。</li>
       <li><strong>注目</strong> — 別の Mac で応答待ちのセッションも、ローカルと同じくメニューバーアイコンのバッジとヘッダーの「応答待ち / 作業中」ピルに数えられ（そのホストの情報が新しい間）、カードには実際の質問が出ます。通知・スリープ防止・Stream Deck はこの Mac のセッションだけが対象です。</li>
+    </ul>
+
+    <h2 id="whistle" lang="en">From an iPhone (whistle)</h2>
+    <h2 lang="ja">iPhone から（whistle）</h2>
+    <p lang="en">
+      <strong>whistle</strong> is an iPhone app in this repository (<code>iOS/</code>). It shows every Mac's board, one
+      section per Mac. Tap a session, speak, check the text, and send it to that session as a new
+      instruction; a blocked session's question is answered the same way. The phone runs the Tailscale
+      app, signed in as the same Tailscale user, and connects straight to each Mac's port <code>47619</code>.
+      The same <code>tailscale whois</code> check admits it, for reading and for sending; the Mac shows no
+      approval dialog. Enter one Mac in whistle's settings: that Mac lists the others it watches.
+    </p>
+    <p lang="ja">
+      <strong>whistle</strong> はこのリポジトリにある iPhone アプリです（<code>iOS/</code>）。すべての Mac の盤面を
+      Mac ごとのセクションで表示します。セッションをタップして話し、文を確認してから送ると、そのセッションへの
+      新しい指示になります。応答待ちのセッションへの回答も同じ操作です。iPhone には Tailscale アプリを入れて
+      同じ Tailscale ユーザーでログインし、各 Mac のポート <code>47619</code> に直接接続します。読み取りも送信も
+      同じ <code>tailscale whois</code> の確認で受け付け、Mac 側に承認ダイアログは出ません。whistle の設定に Mac を
+      1台入れれば、その Mac が見ている他の Mac も出てきます。
+    </p>
+    <ul lang="en">
+      <li><strong>What a session accepts</strong> — a Rex pane, a single-pane zellij session or a zellij pane with an attached client (typed in + Enter, exactly like the HUD's Reply), and a live background worker (cc-daemon). VS Code sessions, plain terminals, subagent cards and finished records are refused with a reason. Line breaks become spaces, other control characters are refused, and the limit is 4000 characters. The Mac logs each send (from where, to which session, how long), never the text.</li>
+      <li><strong>On-device AI</strong> — on iOS 26 with Apple Intelligence, the on-device model turns a session's text into a few spoken sentences before reading it aloud, and cleans your dictation into a clear instruction (shown next to the raw transcript, editable, never sent automatically). Without it, read-aloud speaks the text with markdown stripped and cut at a sentence end, and sending uses the raw transcript; a one-line reason says why.</li>
+      <li><strong>Building it</strong> — needs Xcode: see <code>iOS/README.md</code> (XcodeGen project, set your signing team and bundle ID).</li>
+    </ul>
+    <ul lang="ja">
+      <li><strong>送れるセッション</strong> — Rex のペイン、1ペインの zellij セッションか attach 中の zellij ペイン（HUD の「回答する」と同じく入力して Enter）、動いているバックグラウンドワーカー（cc-daemon 経由）。VS Code・素のターミナル・サブエージェントのカード・終了済みの記録は理由付きで断ります。改行は空白になり、それ以外の制御文字は拒否、上限は 4000 文字です。Mac は送信ごとに「どこから・どのセッションへ・何文字」を記録し、本文は記録しません。</li>
+      <li><strong>端末上の AI</strong> — iOS 26 で Apple Intelligence が使えると、読み上げの前に端末上のモデルがセッションの文を聞きやすい数文にまとめ、音声入力の書き起こしを明確な指示文に整えます（書き起こしの隣に表示・編集でき、自動では送りません）。使えないときは、読み上げは Markdown を除いて文の切れ目で短くした文、送信は書き起こしそのままになり、理由を1行で表示します。</li>
+      <li><strong>ビルド</strong> — Xcode が必要です。<code>iOS/README.md</code> を参照してください（XcodeGen のプロジェクト。署名チームとバンドル ID を設定します）。</li>
     </ul>
 
     <h2 lang="en">Card anatomy</h2>
