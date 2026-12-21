@@ -477,10 +477,10 @@ extension AppDelegate {
         // result" utterance rows are gone — the card is title + meta + gauge. A blocked agent still
         // gets its pending question as a one-line "? …" preview (behind showBlockedQuestion), since
         // that's what tells you what it's asking. Reply (⌘-click / menu) is independent of this.
-        // A background worker's `needs` leads: cc-daemon states the decision it wants ("confirm the
-        // marking style … or provide direction") where lastMessage is only the tail of what it said.
-        if showBlockedQuestion, row.status == "blocked",
-           let lm = row.needs ?? row.lastMessage, !lm.isEmpty {
+        // The real question leads, then a background worker's `needs` (cc-daemon states the decision
+        // it wants — "confirm the marking style … or provide direction"), then lastMessage, only the
+        // tail of what it said (blockedPreviewText).
+        if showBlockedQuestion, row.status == "blocked", let lm = blockedPreviewText(row) {
             let last = makeLabel("? " + lm, size: 11.5, weight: .semibold, color: Cat.peach)
             last.lineBreakMode = .byTruncatingTail
             last.maximumNumberOfLines = 1
@@ -715,7 +715,7 @@ extension AppDelegate {
                     ?? familyChildren.first { $0.status == "working" }
                 if let u = urgent {
                     let isQ = u.status == "blocked"
-                    let hl = makeLabel((isQ ? "? " : "") + (u.needs ?? u.lastMessage ?? u.activity ?? u.label),
+                    let hl = makeLabel((isQ ? "? " : "") + ((isQ ? blockedPreviewText(u) : nil) ?? u.lastMessage ?? u.activity ?? u.label),
                                        size: 10.5, color: isQ ? Cat.peach : Cat.subtext)
                     hl.lineBreakMode = .byTruncatingTail
                     content.addArrangedSubview(hl)

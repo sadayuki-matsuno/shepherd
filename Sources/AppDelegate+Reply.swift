@@ -146,8 +146,9 @@ extension AppDelegate {
             // live account of what it's asking — and it always has one, since that's what marks the
             // worker blocked in the first place.
             let needs = row.needs?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // A remote row has no transcript here: its question came over the wire (row.question).
             let question = blockedPromptFromTranscript(cwd: row.cwd, sessionId: row.sessionId)
-                ?? (needs?.isEmpty == false ? needs : nil)
+                ?? row.question ?? (needs?.isEmpty == false ? needs : nil)
             let last = lastAssistantTextFromTranscript(cwd: row.cwd, sessionId: row.sessionId)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let cleaned = question ?? last

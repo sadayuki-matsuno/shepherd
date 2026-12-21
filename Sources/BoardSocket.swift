@@ -42,6 +42,8 @@ final class BoardServer {
     private let queue = DispatchQueue(label: "shepherd.board.server")
     private var listenSource: DispatchSourceRead?
     private var subscribers: [Int32: DispatchSourceRead] = [:]
+    private var rows: [AgentRow] = []
+    private var questionRecheckPending = false
     private var payload: [[String: Any]] = []
     private var payloadKey = ""
     private var lastSentAt = Date.distantPast
@@ -83,27 +85,41 @@ final class BoardServer {
         unlink(path)
     }
 
-    // Latest local rows. `questions` nil = read each blocked row's question from its transcript here,
-    // on the server queue (file IO stays off the main thread). An unchanged board sends nothing but
-    // a heartbeat, at most every 20 s — the viewer's staleness clock (remoteBoardStaleAfter).
-    func publish(rows: [AgentRow], questions: [String: String]? = nil) {
+    // Latest local rows. An unchanged board sends nothing but a heartbeat, at most every 20 s — the
+    // viewer's staleness clock (remoteBoardStaleAfter).
+    //
+    // A blocked row whose question is still nil gets one re-read of its transcript a few seconds
+    // later (on this queue — file IO stays off the main thread): the registry flips to `waiting`
+    // a moment before the AskUserQuestion record is flushed, and the next refresh can be up to 30 s
+    // away. A permission prompt never has a question; its re-read just finds nothing, once per publish.
+    func publish(rows: [AgentRow]) {
         queue.async {
-            var qs = questions ?? [:]
-            if questions == nil {
-                for r in rows where r.status == "blocked" && r.remoteHost == nil {
-                    qs[r.sessionId] = blockedPromptFromTranscript(cwd: r.cwd, sessionId: r.sessionId)
+            self.rows = rows
+            self.push()
+            guard !self.questionRecheckPending,
+                  rows.contains(where: { $0.status == "blocked" && $0.question == nil && $0.remoteHost == nil }) else { return }
+            self.questionRecheckPending = true
+            self.queue.asyncAfter(deadline: .now() + 3) {
+                self.questionRecheckPending = false
+                for i in self.rows.indices where self.rows[i].status == "blocked" && self.rows[i].question == nil
+                    && self.rows[i].remoteHost == nil {
+                    self.rows[i].question = blockedPromptFromTranscript(cwd: self.rows[i].cwd, sessionId: self.rows[i].sessionId)
                 }
+                self.push()
             }
-            let payload = boardRowsPayload(rows, questions: qs)
-            let key = boardLine(["rows": payload])
-            let now = Date()
-            if key != self.payloadKey {
-                self.payload = payload
-                self.payloadKey = key
-                self.broadcast(self.snapshotLine(now))
-            } else if now.timeIntervalSince(self.lastSentAt) >= 20 {
-                self.broadcast(boardHeartbeatLine(at: now))
-            }
+        }
+    }
+
+    private func push() {
+        let payload = boardRowsPayload(rows)
+        let key = boardLine(["rows": payload])
+        let now = Date()
+        if key != payloadKey {
+            self.payload = payload
+            payloadKey = key
+            broadcast(snapshotLine(now))
+        } else if now.timeIntervalSince(lastSentAt) >= 20 {
+            broadcast(boardHeartbeatLine(at: now))
         }
     }
 

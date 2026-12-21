@@ -247,7 +247,10 @@ func fetchAgents() -> [AgentRow] {
                         startedAt: e.startedAt,
                         forkKey: transcriptForkKey(cwd: cwd, sessionId: e.sessionId),
                         isBackground: e.isBackground, pid: e.pid,
-                        needs: job?.needs ?? (reg?.status == "waiting" ? reg?.waitingFor : nil),
+                        // The daemon's stated decision only. The registry's waitingFor is a generic
+                        // label ("input needed" / "permission prompt") that would shadow the real
+                        // question and the last message in the card preview (blockedPreviewText).
+                        needs: job?.needs,
                         editorBundleId: backend == .vscode ? env.bundleId : nil,
                         termProgram: env.termProgram, entrypoint: reg?.entrypoint,
                         // The session's own env first (see envConfigDirs above); the registry file's
@@ -258,7 +261,10 @@ func fetchAgents() -> [AgentRow] {
                         contextWindowTokens: ctx.window,
                         rexPane: backend == .rex ? env.rexBlock.map {
                             RexPane(server: env.rexServer, blockId: $0, windowId: rexBlocks[$0] ?? nil)
-                        } : nil)
+                        } : nil,
+                        // Leads the card preview, and crosses to other Macs (BoardServer re-reads it
+                        // once if the transcript hadn't caught up yet).
+                        question: status == "blocked" ? blockedPromptFromTranscript(cwd: cwd, sessionId: e.sessionId) : nil)
     }
 
     // Each row's facts are dominated by subprocess / file IO, so build rows concurrently — wall-clock

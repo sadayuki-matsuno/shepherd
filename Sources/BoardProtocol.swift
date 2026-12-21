@@ -55,9 +55,9 @@ func boardHeartbeatLine(at: Date) -> String {
     boardLine(["proto": boardProtocolVersion, "type": "heartbeat", "at": at.timeIntervalSince1970])
 }
 
-// The wire form of this Mac's rows. `questions` = session id → the blocked question read from the
-// transcript (the viewer has no transcript to read it from). Remote rows are skipped (no loops).
-func boardRowsPayload(_ rows: [AgentRow], questions: [String: String]) -> [[String: Any]] {
+// The wire form of this Mac's rows. A blocked row's `question` (read from its transcript) rides
+// along — the viewer has no transcript to read it from. Remote rows are skipped (no loops).
+func boardRowsPayload(_ rows: [AgentRow]) -> [[String: Any]] {
     rows.filter { $0.remoteHost == nil }.map { r in
         var o: [String: Any] = [
             "sessionId": r.sessionId, "status": r.status, "label": r.label, "cwd": r.cwd,
@@ -88,7 +88,7 @@ func boardRowsPayload(_ rows: [AgentRow], questions: [String: String]) -> [[Stri
         put("repoName", r.repoName)
         put("lastMessage", r.lastMessage)
         put("needs", r.needs)
-        put("question", questions[r.sessionId])
+        put("question", r.question)
         put("parentSessionId", r.parentSessionId)
         if r.isFork { o["isFork"] = true }
         if r.isBackground { o["isBackground"] = true }
@@ -212,15 +212,16 @@ private func remoteRow(_ o: [String: Any], host: String) -> AgentRow? {
                        updatedAt: date(o["updatedAt"]), lastMessage: s("lastMessage"),
                        startedAt: date(o["startedAt"]), isFork: o["isFork"] as? Bool ?? false,
                        isBackground: o["isBackground"] as? Bool ?? false,
-                       // The question leads: it's what the card preview and the reply popover show,
-                       // and this Mac has no transcript to read it from.
-                       needs: s("question") ?? s("needs"),
+                       // Only the daemon's decision; the question has its own field (row.question
+                       // below) so a peer's generic needs can't shadow it (blockedPreviewText).
+                       needs: s("needs"),
                        isSubagent: o["isSubagent"] as? Bool ?? false,
                        termProgram: s("termProgram"), entrypoint: s("entrypoint"),
                        effort: s("effort"), fastMode: o["fast"] as? Bool ?? false,
                        shellRunning: o["shellRunning"] as? Bool ?? false, monitors: monitors,
                        contextWindowTokens: o["contextWindow"] as? Int, rexPane: pane)
     row.remoteHost = host
+    row.question = s("question")
     row.remoteHasProcess = o["hasProcess"] as? Bool
     return row
 }

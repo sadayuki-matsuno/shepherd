@@ -216,7 +216,7 @@ struct AgentRow {
     let subagents: [SubagentRecord]  // Agent-tool subagents spawned by this session (all states)
     let zellijSendable: Bool  // a zellij row we can safely send keystrokes to (1 tab / 1 pane, B1)
     let updatedAt: Date?      // status file's updated_at (last real event) — drives the 24h filter (A3)
-    let lastMessage: String?  // latest assistant text (A2) — the finished/blocked "last utterance" line
+    var lastMessage: String?  // latest assistant text (A2) — the finished/blocked "last utterance" line
     // Trailing defaulted fields (kept last so existing positional call sites are unaffected):
     var startedAt: Date? = nil    // session start (status file's started_at) — picks the root of a fork group
     var forkKey: String? = nil    // fork fingerprint: the FIRST user message's timestamp. A --fork-session
@@ -262,6 +262,10 @@ struct AgentRow {
                                        // pid != nil — the pid itself doesn't cross the wire). Tells a
                                        // live bg worker from a finished record. nil = an older peer
                                        // that doesn't say: neither archived nor marked parked
+    var question: String? = nil        // a blocked session's pending AskUserQuestion / ExitPlanMode,
+                                       // from its transcript (blockedPromptFromTranscript): read by
+                                       // fetchAgents for a local blocked row, carried on the wire
+                                       // for a remote one (that Mac read it). Leads the card preview
 
     // What this session runs on, as chip text ("zellij" / "VS Code" / "Ghostty" / "claude -p" …).
     var runtime: String? {
@@ -847,12 +851,31 @@ func keepAwakeCount(_ rows: [AgentRow], now: Date = Date()) -> Int {
     }.count
 }
 
-// The menu-bar icon's badge: everything stopped on a human — blocked sessions (the same rows the
-// header's needs-input pill counts, so pass the 24h-filtered board) plus routines stopped at a
-// permission prompt (the ROUTINES section's approval chip). 0 = bare icon.
+// The menu-bar icon's badge: everything stopped on a human — blocked sessions, local AND the other
+// Macs' current (not stale) rows (the same rows headerStatusCounts counts for the header / strip
+// pills, so pass the 24h-filtered board) plus routines stopped at a permission prompt (the ROUTINES
+// section's approval chip). 0 = bare icon. Notifications, sleep prevention and the Stream Deck stay
+// local-only: they act on this Mac's sessions.
 func attentionCount(rows: [AgentRow], routines: [Routine]) -> Int {
     rows.filter { $0.status == "blocked" }.count
         + routines.filter { $0.liveState == "requires_action" }.count
+}
+
+// The header / minimized-strip status pills: blocked and working across this Mac's rows and the
+// displayed (non-stale) remote rows — the same population as the menu-bar badge, so the pill and
+// the badge never disagree. total decides "no agents" vs "all idle".
+func headerStatusCounts(local: [AgentRow], remote: [AgentRow]) -> (blocked: Int, working: Int, total: Int) {
+    let all = local + remote
+    return (all.filter { $0.status == "blocked" }.count, all.filter { $0.status == "working" }.count, all.count)
+}
+
+// A blocked card's one-line "? …" preview: the real question first (transcript / wire), then a
+// background worker's daemon `needs` (the decision it states), then the last thing it said. The
+// registry's generic waitingFor ("input needed" / "permission prompt") is never a candidate — it
+// would shadow both (fetchAgents keeps it out of `needs`).
+func blockedPreviewText(_ row: AgentRow) -> String? {
+    [row.question, row.needs, row.lastMessage].lazy
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
 }
 
 // What the brand bar's minimize button does (⚙ menu, defaults `minimizeAction`). menuBar hides

@@ -4,6 +4,12 @@ import Foundation
 // Rex app-client match over Tailscale.
 
 private func richLocalRow() -> AgentRow {
+    var row = richLocalRowBase()
+    row.question = "Pick A or B?"
+    return row
+}
+
+private func richLocalRowBase() -> AgentRow {
     let pane = RexPane(server: "unix:///Users/me/rex/server.sock", blockId: "block:b1", windowId: "window:w1")
     let monitor = MonitorTask(taskId: "bt1", description: "watch CI", startedAt: Date(timeIntervalSince1970: 1_800_000_050),
                               timeoutMs: 60_000, persistent: false)
@@ -20,7 +26,7 @@ private func richLocalRow() -> AgentRow {
                     subagents: [SubagentRecord(agentId: "a1", type: "Explore", name: "scout", working: true)],
                     zellijSendable: true, updatedAt: Date(timeIntervalSince1970: 1_800_000_100),
                     lastMessage: "Which option?", startedAt: Date(timeIntervalSince1970: 1_799_999_000),
-                    isBackground: false, pid: 4242, needs: "permission prompt", editorBundleId: "com.microsoft.VSCode",
+                    isBackground: false, pid: 4242, needs: "confirm the marking style", editorBundleId: "com.microsoft.VSCode",
                     termProgram: "rex", entrypoint: "cli", configDir: "/Users/me/.claude-work", effort: "xhigh",
                     fastMode: true, shellRunning: true, monitors: [monitor], contextWindowTokens: 1_000_000,
                     rexPane: pane)
@@ -81,7 +87,7 @@ func runBoardTests() {
     }
 
     test("boardRowsPayload: exposes the shared fields, drops the local-only ones") {
-        let payload = boardRowsPayload([richLocalRow()], questions: ["11111111-aaaa": "Pick A or B?"])
+        let payload = boardRowsPayload([richLocalRow()])
         expectEq(payload.count, 1)
         let r = payload.first ?? [:]
         expectEq(r["sessionId"] as? String, "11111111-aaaa")
@@ -96,7 +102,7 @@ func runBoardTests() {
         expectEq(r["prNo"] as? Int, 40)
         expectEq(r["ci"] as? String, "fail")
         expectEq(r["question"] as? String, "Pick A or B?", "the blocked question rides along")
-        expectEq(r["needs"] as? String, "permission prompt")
+        expectEq(r["needs"] as? String, "confirm the marking style")
         expectEq(r["cwd"] as? String, "/Users/me/src/shepherd")
         expectEq(r["lastMessage"] as? String, "Which option?")
         expectEq((r["links"] as? [[String: Any]])?.first?["url"] as? String, "https://claude.ai/a/1")
@@ -114,12 +120,12 @@ func runBoardTests() {
     test("boardRowsPayload: a remote row is never re-exported (no relay loops)") {
         var remote = makeRow(sessionId: "r1", status: "working")
         remote.remoteHost = "studio"
-        let payload = boardRowsPayload([makeRow(sessionId: "l1"), remote], questions: [:])
+        let payload = boardRowsPayload([makeRow(sessionId: "l1"), remote])
         expectEq(payload.compactMap { $0["sessionId"] as? String }, ["l1"])
     }
 
     test("parseBoardLine: a snapshot round-trips into remote rows tagged with the viewing host label") {
-        let payload = boardRowsPayload([richLocalRow()], questions: ["11111111-aaaa": "Pick A or B?"])
+        let payload = boardRowsPayload([richLocalRow()])
         let line = boardLine(["proto": 1, "type": "snapshot", "host": "studio.local", "at": 1_800_000_200.0,
                               "rows": payload])
         expect(!line.contains("\n"), "one line per message")
@@ -145,7 +151,9 @@ func runBoardTests() {
         expectEq(r.branch, "feat/x")
         expectEq(r.prNo, 40)
         expect(r.ciState == .fail, "ci")
-        expectEq(r.needs, "Pick A or B?", "the question leads — it is what the card and reply popover show")
+        expectEq(r.question, "Pick A or B?", "the question crosses as its own field (no transcript here)")
+        expectEq(r.needs, "confirm the marking style", "needs stays the daemon's decision — never overwritten by the question")
+        expectEq(blockedPreviewText(r), "Pick A or B?", "the card preview leads with the real question")
         expectEq(r.lastMessage, "Which option?")
         expectEq(r.links.first?.title, "Report")
         expectEq(r.subagents.first?.name, "scout")
@@ -163,6 +171,77 @@ func runBoardTests() {
         expect(closeMethod(for: r) == .unavailable, "a remote session can't be stopped from here")
     }
 
+    test("blockedPreviewText: the real question, then the daemon's needs, then lastMessage; blanks skipped") {
+        var r = makeRow(sessionId: "p1", status: "blocked")
+        r.lastMessage = "Which option?"
+        expectEq(blockedPreviewText(r), "Which option?", "no question, no daemon needs → the last message")
+        r.needs = "confirm the marking style"
+        expectEq(blockedPreviewText(r), "confirm the marking style", "a daemon decision beats the last message")
+        r.question = "Pick A or B?"
+        expectEq(blockedPreviewText(r), "Pick A or B?", "the real question leads")
+        r.question = "  \n"
+        r.needs = ""
+        expectEq(blockedPreviewText(r), "Which option?", "blank fields don't shadow the next one")
+        r.lastMessage = nil
+        expectNil(blockedPreviewText(r), "nothing to show")
+    }
+
+    test("parseBoardLine: a peer's generic needs never shadows its question or last message") {
+        // An older peer sent registry waitingFor ("input needed") as needs; the question / last
+        // message must still lead the remote card's preview.
+        let row: [String: Any] = ["sessionId": "q1", "status": "blocked", "needs": "input needed",
+                                  "question": "Cap the retries at 5?", "lastMessage": "Shall I?"]
+        if case .snapshot(_, _, let rows)? = parseBoardLine(boardLine(["proto": 1, "type": "snapshot", "rows": [row]]), via: "h") {
+            expectEq(rows.first?.question, "Cap the retries at 5?")
+            expectEq(rows.first.flatMap(blockedPreviewText), "Cap the retries at 5?")
+        } else { expect(false, "snapshot expected") }
+    }
+
+    test("BoardServer: a blocked row published before its question hit the transcript gets it shortly after") {
+        let savedProjects = claudeProjectsDir
+        claudeProjectsDir = (testTmpDir as NSString).appendingPathComponent("race-projects")
+        defer { claudeProjectsDir = savedProjects }
+        let cwd = "/tmp/race-repo", sid = "race0000-1111"
+        let path = (testTmpDir as NSString).appendingPathComponent("race.sock")
+        let server = BoardServer(path: path, hostName: "test-mac")
+        expect(server.start(), "server binds")
+        var row = makeRow(sessionId: sid, status: "blocked", cwd: cwd)
+        row.lastMessage = "Shall I?"
+        server.publish(rows: [row])   // registry said waiting; the transcript has no question yet
+        if let fd = connectUnix(path) {
+            send(fd, "{\"proto\":1,\"op\":\"subscribe\"}")
+            if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
+                expectNil(rows.first?.question, "no question yet")
+            } else { expect(false, "initial snapshot") }
+            let dir = (claudeProjectsDir as NSString).appendingPathComponent(sanitizeCwd(cwd))
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let q = #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"q1","input":{"questions":[{"question":"Cap the retries at 5?","options":[]}]}}]}}"#
+            try? (q + "\n").write(toFile: (dir as NSString).appendingPathComponent("\(sid).jsonl"), atomically: true, encoding: .utf8)
+            var tv = timeval(tv_sec: 8, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            // No further publish: the server re-reads on its own.
+            if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
+                expectEq(rows.first?.question, "Cap the retries at 5?", "the late question is re-read and pushed")
+            } else { expect(false, "a follow-up snapshot carrying the question") }
+            close(fd)
+        } else { expect(false, "connect") }
+        server.stop()
+    }
+
+    test("headerStatusCounts: the header / strip pills count local + displayed remote rows (like the badge)") {
+        let local = [makeRow(sessionId: "l1", status: "blocked"), makeRow(sessionId: "l2", status: "idle")]
+        var r1 = makeRow(sessionId: "r1", status: "blocked"); r1.remoteHost = "studio"
+        var r2 = makeRow(sessionId: "r2", status: "working"); r2.remoteHost = "studio"
+        let c = headerStatusCounts(local: local, remote: [r1, r2])
+        expectEq(c.blocked, 2, "a remote blocked row counts")
+        expectEq(c.working, 1, "a remote working row counts")
+        expectEq(c.total, 4)
+        let routines: [Routine] = []
+        expectEq(c.blocked, attentionCount(rows: local + [r1, r2], routines: routines), "matches the menu-bar badge")
+        let none = headerStatusCounts(local: [], remote: [])
+        expectEq(none.total, 0)
+    }
+
     test("removableRecord: a remote background record is never `claude rm`-ed from here") {
         var record = makeRow(sessionId: "b0000000-1111", status: "idle", isBackground: true)
         expectEq(removableRecord(record), "b0000000", "local record: rm applies")
@@ -173,7 +252,7 @@ func runBoardTests() {
     test("parseBoardLine: non-rex remote rows are display-only; heartbeat / error / junk") {
         var plain = makeRow(sessionId: "z1", status: "working", backend: .zellij)
         plain.termProgram = "ghostty"
-        let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([plain], questions: [:])])
+        let line = boardLine(["proto": 1, "type": "snapshot", "rows": boardRowsPayload([plain])])
         if case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "h") {
             expect(rows.first?.backend == .other, "a remote zellij pane can't be reached from here")
             expect(rows.first?.sendable == false && rows.first?.replyable == false, "nor typed into")
@@ -325,7 +404,7 @@ func runBoardTests() {
         var st = stat()
         if stat(path, &st) == 0 { mode = st.st_mode & 0o777 }
         expectEq(mode, 0o600, "owner-only socket")
-        server.publish(rows: [makeRow(sessionId: "s1", status: "working")], questions: [:])
+        server.publish(rows: [makeRow(sessionId: "s1", status: "working")])
 
         if let fd = connectUnix(path) {
             send(fd, "{\"proto\":1,\"op\":\"list\"}")
@@ -350,7 +429,7 @@ func runBoardTests() {
             if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
                 expectEq(rows.map { $0.status }, ["working"], "subscribe starts with the snapshot")
             } else { expect(false, "initial snapshot") }
-            server.publish(rows: [makeRow(sessionId: "s1", status: "blocked")], questions: [:])
+            server.publish(rows: [makeRow(sessionId: "s1", status: "blocked")])
             if case .snapshot(_, _, let rows)? = parseBoardLine(readLine(fd) ?? "", via: "h") {
                 expectEq(rows.map { $0.status }, ["blocked"], "a change pushes a fresh snapshot line")
             } else { expect(false, "pushed snapshot") }
@@ -364,14 +443,14 @@ func runBoardTests() {
         let path = (testTmpDir as NSString).appendingPathComponent("c.sock")
         let server = BoardServer(path: path, hostName: "remote-mac")
         expect(server.start(), "server binds")
-        server.publish(rows: [makeRow(sessionId: "s9", status: "idle")], questions: [:])
+        server.publish(rows: [makeRow(sessionId: "s9", status: "idle")])
         let store = RemoteBoardStore()
         let client = BoardClient(host: "studio", socketPath: path, store: store)
         client.connect()
         expect(waitUntil(3) { store.state(for: "studio")?.rows.first?.sessionId == "s9" }, "snapshot stored")
         expectEq(store.state(for: "studio")?.rows.first?.remoteHost, "studio")
         expect(store.state(for: "studio")?.connected == true, "connected")
-        server.publish(rows: [makeRow(sessionId: "s9", status: "working")], questions: [:])
+        server.publish(rows: [makeRow(sessionId: "s9", status: "working")])
         expect(waitUntil(3) { store.state(for: "studio")?.rows.first?.status == "working" }, "push applied")
         server.stop()
         expect(waitUntil(3) { store.state(for: "studio")?.connected == false }, "a drop is noticed")
@@ -381,7 +460,7 @@ func runBoardTests() {
     test("boardRowsPayload/parseBoardLine: hasProcess crosses the wire (pid itself never does)") {
         let live = makeRow(sessionId: "c1000000-live", status: "idle", isBackground: true, pid: 77)
         let record = makeRow(sessionId: "c2000000-done", status: "idle", isBackground: true)
-        let payload = boardRowsPayload([live, record], questions: [:])
+        let payload = boardRowsPayload([live, record])
         expectEq(payload.map { $0["hasProcess"] as? Bool }, [true, false])
         expect(payload.allSatisfy { $0["pid"] == nil }, "pid stays local")
         let line = boardLine(["proto": 1, "type": "snapshot", "rows": payload])
@@ -495,7 +574,7 @@ func runBoardTests() {
         let path = (testTmpDir as NSString).appendingPathComponent("d.sock")
         let server = BoardServer(path: path, hostName: "remote-mac")
         expect(server.start(), "server binds")
-        server.publish(rows: [makeRow(sessionId: "s7", status: "idle")], questions: [:])
+        server.publish(rows: [makeRow(sessionId: "s7", status: "idle")])
         let store = RemoteBoardStore()
         let client = BoardClient(host: "gone", socketPath: path, store: store)
         client.connect()
@@ -503,7 +582,7 @@ func runBoardTests() {
         store.remove("gone")
         client.disconnect()
         expect(waitUntil(3) { !client.isActive }, "reader exits")
-        server.publish(rows: [makeRow(sessionId: "s7", status: "working")], questions: [:])
+        server.publish(rows: [makeRow(sessionId: "s7", status: "working")])
         usleep(200_000)
         expectNil(store.state(for: "gone"), "the reader's exit (connected=false) doesn't resurrect it")
         server.stop()
