@@ -800,6 +800,22 @@ func runBoardTests() {
                "whois failed → refused")
     }
 
+    test("boardTickDecision: an unreadable status keeps listeners; only a positive answer tears down") {
+        expectEq(boardTickDecision(read: .unreadable, failures: 0), .keep(failures: 1), "one failed read")
+        expectEq(boardTickDecision(read: .unreadable, failures: 1), .keep(failures: 2))
+        expectEq(boardTickDecision(read: .unreadable, failures: 2), .apply(failures: 3), "3rd failure in a row: treat as stopped")
+        expectEq(boardTickDecision(read: .answered, failures: 2), .apply(failures: 0), "a good answer resets the count")
+    }
+
+    test("tailscaleStatusRead: nil / garbage output is unreadable; a parsed non-Running state is an answer") {
+        expectEq(tailscaleStatusRead(nil), .unreadable, "timeout")
+        expectEq(tailscaleStatusRead("not json"), .unreadable, "parse failure")
+        expectEq(tailscaleStatusRead("{}"), .unreadable, "no BackendState")
+        expectEq(tailscaleStatusRead(#"{"BackendState":"Stopped"}"#), .answered, "Tailscale is down")
+        expectEq(tailscaleStatusRead(#"{"BackendState":"Running","Self":{"UserID":1,"Tags":["tag:x"],"TailscaleIPs":["100.64.0.1"]}}"#),
+                 .answered, "tagged user: positive answer")
+    }
+
     test("boardListenPlan: bind what isn't bound yet, restart only when a bound address is no longer wanted") {
         let a = "100.64.0.1", b = "fd7a:115c:a1e0::1", c = "100.64.0.9"
         expectEq(boardListenPlan(want: [a, b], listening: []), BoardListenPlan(restart: false, bind: [a, b]), "first tick")
@@ -949,21 +965,32 @@ func runBoardTests() {
         expectNil(pendingDialogFromScreen(""), "empty capture")
     }
 
-    test("resolveBlockedQuestion: transcript first, then this episode's cached text, then the screen") {
+    test("resolveBlockedQuestion: transcript first, then a fresh screen read, the episode's cache only as a fallback") {
         let since = Date(timeIntervalSince1970: 1_800_000_000)
         var screenCalls = 0
         let screen: () -> String? = { screenCalls += 1; return "Tea or coffee?" }
         expectEq(resolveBlockedQuestion(cached: (since, "old"), since: since, transcript: { "from transcript" }, screen: screen),
                  "from transcript", "the transcript record is authoritative once it exists")
-        expectEq(resolveBlockedQuestion(cached: (since, "cached"), since: since, transcript: { nil }, screen: screen),
-                 "cached", "same blocked episode: kept across refreshes")
-        expectEq(screenCalls, 0, "a cached episode doesn't capture the screen again")
+        expectEq(screenCalls, 0, "the transcript answers without a capture")
+        expectEq(resolveBlockedQuestion(cached: (since, "cached"), since: since, transcript: { nil }, screen: { nil }),
+                 "cached", "same blocked episode: kept when the capture fails")
+        expectEq(resolveBlockedQuestion(cached: (since.addingTimeInterval(-60), "previous episode"), since: since,
+                                        transcript: { nil }, screen: { nil }),
+                 nil, "an earlier episode's text is never reused")
         expectEq(resolveBlockedQuestion(cached: (since.addingTimeInterval(-60), "previous episode"), since: since,
                                         transcript: { nil }, screen: screen),
-                 "Tea or coffee?", "an earlier episode's text is never reused")
+                 "Tea or coffee?")
         expectEq(screenCalls, 1)
         expectNil(resolveBlockedQuestion(cached: nil, since: since, transcript: { nil }, screen: { nil }),
                   "nothing anywhere: nil (the next refresh tries again)")
+    }
+
+    test("resolveBlockedQuestion: B asked right after A inside one episode — the fresh screen beats A's cached text") {
+        // waiting -> busy -> waiting between two refreshes leaves statusSince unchanged.
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        expectEq(resolveBlockedQuestion(cached: (since, "Question A?"), since: since, transcript: { nil },
+                                        screen: { "Question B?" }),
+                 "Question B?", "a fresh read wins over the cache")
     }
 
     test("blockedQuestion: a blocked row whose transcript never gets the question keeps the screen's text") {
@@ -1002,6 +1029,19 @@ func runBoardTests() {
         let q = blockedQuestion(sessionId: sid, cwd: cwd, since: since, screen: { askScreen })
         expect(q?.contains("Question A") == false, "the answered question is not shown")
         expectEq(q.map { String($0.prefix(23)) }, "Tea or coffee?\n  1. Tea", "read from the screen")
+    }
+
+    test("blockedQuestion: B replaces A's cached screen text within one episode") {
+        let savedProjects = claudeProjectsDir
+        claudeProjectsDir = (testTmpDir as NSString).appendingPathComponent("ab-projects")
+        defer { claudeProjectsDir = savedProjects }
+        let since = Date(timeIntervalSince1970: 1_800_001_000)
+        let first = blockedQuestion(sessionId: "ab0-1111", cwd: "/tmp/ab-repo", since: since, screen: { askScreen })
+        expect(first?.contains("Tea or coffee?") == true, "A is read")
+        let second = blockedQuestion(sessionId: "ab0-1111", cwd: "/tmp/ab-repo", since: since,
+                                     screen: { askScreen.replacingOccurrences(of: "Tea or coffee?", with: "Milk or sugar?") })
+        expect(second?.contains("Milk or sugar?") == true && second?.contains("Tea or coffee?") == false,
+               "B is shown, not A's cache")
     }
 
     test("replyPreviewText: a remote row with no question / needs falls back to its wire lastMessage") {

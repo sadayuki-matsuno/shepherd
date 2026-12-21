@@ -894,16 +894,20 @@ func replyPreviewText(_ row: AgentRow, transcriptQuestion: String?, transcriptLa
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
 }
 
-// A blocked row's question: the transcript's record when it exists; else the text already found in
-// this blocked episode (`since` = the row's statusSince — a new episode never reuses an old text);
-// else the pane's screen. An interactive session writes the AskUserQuestion record only once it is
-// answered (CLI 2.1.353 — CLAUDE.md landmine list), so for the whole episode the screen is the only
-// source, and the cache keeps a one-time read across refreshes.
+// A blocked row's question: the transcript's record when it exists; else a fresh read of the pane's
+// screen; else the text already found in this blocked episode (`since` = the row's statusSince — a
+// new episode never reuses an old text). An interactive session writes the AskUserQuestion record
+// only once it is answered (CLI 2.1.353 — CLAUDE.md landmine list), so the screen is the only source.
+// The cache is only a fallback for a failed capture, never preferred: question B can replace A
+// between two refreshes (waiting→busy→waiting) without statusSince moving, so a cache hit could be
+// A's stale text. `screen` is nil-returning for rows without a Rex pane, so the cost stays bounded
+// to blocked Rex rows.
 func resolveBlockedQuestion(cached: (since: Date, text: String)?, since: Date,
                             transcript: () -> String?, screen: () -> String?) -> String? {
     if let t = transcript() { return t }
+    if let s = screen() { return s }
     if let c = cached, c.since == since { return c.text }
-    return screen()
+    return nil
 }
 
 // What the brand bar's minimize button does (⚙ menu, defaults `minimizeAction`). menuBar hides

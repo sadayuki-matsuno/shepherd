@@ -134,7 +134,7 @@ var blockedQuestionCache: [String: (since: Date, text: String)] = [:]
 
 // A blocked row's question (resolveBlockedQuestion), cached per episode. `screen` returns the pane's
 // raw screen text (parsed here by pendingDialogFromScreen) — called only when neither the transcript
-// nor this episode's cache has it. Called from buildRow
+// has it (this episode's cache is only the fallback for a failed capture). Called from buildRow
 // and from BoardServer's re-read, never under factsLock.
 func blockedQuestion(sessionId: String, cwd: String, since: Date, screen: () -> String?) -> String? {
     factsLock.lock()

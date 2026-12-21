@@ -105,6 +105,28 @@ func tailscaleBoardPeerAllowed(_ peer: TailscaleWhoisPeer?, peerIP: String, self
     return !([peerIP] + peer.addresses).compactMap(bytes).contains(where: mine.contains)
 }
 
+// What one `tailscale status --json` read amounted to. A timeout or unparseable output says nothing
+// about Tailscale (`unreadable`); anything parsed — stopped, tagged, no addresses, running — is an answer.
+enum TailscaleStatusRead: Equatable { case unreadable, answered }
+
+func tailscaleStatusRead(_ out: String?) -> TailscaleStatusRead {
+    guard let out, let d = out.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          obj["BackendState"] is String else { return .unreadable }
+    return .answered
+}
+
+// How a tick treats its read: `keep` leaves the listeners and board-endpoint.json as they are (one
+// flaky read must not drop every TCP subscriber); `apply` acts on the answer. After
+// `boardStatusFailureLimit` unreadable reads in a row the silence itself is treated as "down".
+let boardStatusFailureLimit = 3
+enum BoardTickDecision: Equatable { case keep(failures: Int), apply(failures: Int) }
+
+func boardTickDecision(read: TailscaleStatusRead, failures: Int) -> BoardTickDecision {
+    guard read == .unreadable else { return .apply(failures: 0) }
+    return failures + 1 >= boardStatusFailureLimit ? .apply(failures: failures + 1) : .keep(failures: failures + 1)
+}
+
 // One tick of the listener: which wanted addresses to bind, and whether the live listeners must be
 // closed first (one of them is no longer wanted). An address that failed to bind last time is
 // simply still missing, so it is retried here without dropping the listeners that work.
@@ -203,6 +225,7 @@ final class TailscaleBoardEndpoint {
     let server: BoardServer
     private let queue = DispatchQueue(label: "shepherd.tailscale.endpoint")
     private var listening: [String] = []          // queue-only: the addresses a listener is bound on
+    private var statusFailures = 0                // queue-only: consecutive unreadable status reads
     private var published: (userId: Int64, addresses: [String])?   // queue-only: what board-endpoint.json says
     private let lock = NSLock()
     private var selfInfo: (userId: Int64, ips: [String], nodeId: String?)?   // read by the authorizer on accept threads
@@ -214,7 +237,16 @@ final class TailscaleBoardEndpoint {
 
     func tick() {
         queue.async { [self] in
-            let me = tailscaleBin.flatMap { runCommand([$0, "status", "--json"], timeout: 5) }.flatMap(parseTailscaleStatus)
+            let out = tailscaleBin.flatMap { runCommand([$0, "status", "--json"], timeout: 5) }
+            let decision = boardTickDecision(read: tailscaleStatusRead(out), failures: statusFailures)
+            switch decision {
+            case .keep(let failures):
+                statusFailures = failures
+                return   // can't tell: leave the listeners, selfInfo and board-endpoint.json alone
+            case .apply(let failures):
+                statusFailures = failures
+            }
+            let me = out.flatMap(parseTailscaleStatus)
             lock.lock(); selfInfo = me; lock.unlock()
             let want = me?.ips ?? []
             let plan = boardListenPlan(want: want, listening: listening)
