@@ -130,11 +130,26 @@ extension AppDelegate {
             col.orientation = .vertical
             col.alignment = .leading
             col.spacing = 8
+            col.setHuggingPriority(NSLayoutConstraint.Priority(999), for: .vertical)   // see rowView's inner
             for key in keys {
                 if let s = byKey[key] { col.addArrangedSubview(sectionColumnView(s, manual: false, remote: true)) }
             }
-            col.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
-            row.addArrangedSubview(col)
+            // Top-pinned in a wrapper, like columnsView: a column placed straight into the row stack
+            // is stretched to the tallest column's height, and the stack hands that extra height to
+            // its lowest-hugging arranged view — one card grew 2.5x with blank space under its title.
+            // bottom ≤ lets the wrapper take the row height while the column keeps its fitting height.
+            let wrap = NSView()
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            col.translatesAutoresizingMaskIntoConstraints = false
+            wrap.addSubview(col)
+            NSLayoutConstraint.activate([
+                col.topAnchor.constraint(equalTo: wrap.topAnchor),
+                col.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+                col.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+                col.bottomAnchor.constraint(lessThanOrEqualTo: wrap.bottomAnchor),
+                wrap.widthAnchor.constraint(equalToConstant: columnWidth),
+            ])
+            row.addArrangedSubview(wrap)
         }
         return row
     }

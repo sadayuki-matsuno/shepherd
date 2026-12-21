@@ -145,6 +145,10 @@ extension AppDelegate {
         inner.orientation = .vertical
         inner.alignment = .leading
         inner.spacing = 3
+        // Hug the content (999, not the stack default 250): a default stack yields to any outside
+        // pull above 250 and pads the difference as blank space after its last view — a card in a
+        // short column grew to its tallest sibling column with nothing under the title (2026-12-21).
+        inner.setHuggingPriority(NSLayoutConstraint.Priority(999), for: .vertical)
         inner.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(inner)
         // Attention states carry a 19px status banner across the card's top (v7) — the content

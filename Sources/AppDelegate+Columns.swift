@@ -335,6 +335,7 @@ extension AppDelegate {
 
         let columns: [NSStackView] = (0..<colCount).map { _ in
             let s = NSStackView(); s.orientation = .vertical; s.alignment = .leading; s.spacing = 8
+            s.setHuggingPriority(NSLayoutConstraint.Priority(999), for: .vertical)   // see rowView's inner
             s.translatesAutoresizingMaskIntoConstraints = false
             return s
         }
@@ -387,6 +388,7 @@ extension AppDelegate {
         col.orientation = .vertical
         col.alignment = .leading
         col.spacing = 6
+        col.setHuggingPriority(NSLayoutConstraint.Priority(999), for: .vertical)   // see rowView's inner
         col.translatesAutoresizingMaskIntoConstraints = false
         col.addArrangedSubview(repoColumnHeader(section, key: key, collapsed: collapsed, manual: manual, width: inner,
                                                 remote: remote))
