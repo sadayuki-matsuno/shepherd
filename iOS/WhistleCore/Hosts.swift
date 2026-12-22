@@ -62,7 +62,8 @@ private func parseHostEntry(_ s: String, defaultPort: UInt16) -> HostEndpoint? {
     return HostEndpoint(host: host.lowercased(), port: port)
 }
 
-// One Mac to subscribe to: a configured host (key = what the user typed), or a peer another Mac
+// One Mac to subscribe to: a configured host (key = its display form, host or host:port — the same
+// host on two ports is two targets), or a peer another Mac
 // told us about (key "peer:<label>", its Tailscale addresses tried in order).
 struct BoardTarget: Equatable {
     let key: String
@@ -73,9 +74,10 @@ struct BoardTarget: Equatable {
 
 // Configured hosts first, in the user's order; then every peer that isn't one of them — not dialed
 // by one of its addresses, and not already on screen under its own hostname (a MagicDNS name and
-// a Rex label can name the same Mac; the snapshot's `host` is what tells).
+// a Rex label can name the same Mac; the snapshot's `host` is what tells — so the store retargets
+// when a configured board first reports its hostname, in case a peers answer came first).
 func boardTargets(configured: [HostEndpoint], peers: [BoardPeer], knownHostNames: Set<String>) -> [BoardTarget] {
-    var out = configured.map { BoardTarget(key: $0.host, title: $0.host, addresses: [$0.host], port: $0.port) }
+    var out = configured.map { BoardTarget(key: $0.display, title: $0.display, addresses: [$0.host], port: $0.port) }
     let dialed = Set(configured.map(\.host))
     for p in peers where !p.addresses.contains(where: dialed.contains) && !(p.hostName.map(knownHostNames.contains) ?? false) {
         let key = "peer:\(p.host)"

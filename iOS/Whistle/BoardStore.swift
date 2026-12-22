@@ -21,28 +21,32 @@ final class BoardStore {
 
     private(set) var boards: [MacBoard] = []
     @ObservationIgnored private var configured: [HostEndpoint] = []
-    @ObservationIgnored private var links: [String: BoardLink] = [:]
+    // The live link per board key, with the generation it was dialed under: a link's callbacks act
+    // only while it is still the current one — an old link's late onEnd after a retarget or redial
+    // must not end the new attempt (and leak its connection).
+    @ObservationIgnored private var links: [String: (link: BoardLink, gen: Int)] = [:]
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var peersFrom: [String: [BoardPeer]] = [:]
     @ObservationIgnored private var timer: Timer?
 
     func configure(_ hosts: [HostEndpoint]) {
         guard hosts != configured else { return }
         configured = hosts
-        peersFrom = peersFrom.filter { key, _ in hosts.contains { $0.host == key } }
+        peersFrom = peersFrom.filter { key, _ in hosts.contains { $0.display == key } }
         retarget()
     }
 
     private func retarget() {
-        let configuredKeys = Set(configured.map(\.host))
+        let configuredKeys = Set(configured.map(\.display))
         let known = Set(boards.filter { configuredKeys.contains($0.id) }.compactMap(\.hostName))
         let targets = boardTargets(configured: configured, peers: peersFrom.values.flatMap { $0 }, knownHostNames: known)
-        let old = Dictionary(uniqueKeysWithValues: boards.map { ($0.id, $0) })
+        let old = Dictionary(boards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for key in old.keys where !targets.contains(where: { $0.key == key }) {
-            links.removeValue(forKey: key)?.cancel()
+            links.removeValue(forKey: key)?.link.cancel()
         }
         boards = targets.map { t in
             if let b = old[t.key], b.target == t { return b }
-            links.removeValue(forKey: t.key)?.cancel()
+            links.removeValue(forKey: t.key)?.link.cancel()
             return MacBoard(target: t, machine: ConnectionMachine(addressCount: t.addresses.count))
         }
         tick()
@@ -61,14 +65,14 @@ final class BoardStore {
     func stop() {
         timer?.invalidate()
         timer = nil
-        for link in links.values { link.cancel() }
+        for entry in links.values { entry.link.cancel() }
     }
 
     private func tick() {
         let now = Date()
         for i in boards.indices {
             let key = boards[i].id
-            if boards[i].machine.shouldDrop(now: now) { links[key]?.cancel() }
+            if boards[i].machine.shouldDrop(now: now) { links[key]?.link.cancel() }
             if links[key] == nil, boards[i].machine.shouldConnect(now: now) { connect(i, now: now) }
         }
     }
@@ -77,12 +81,21 @@ final class BoardStore {
         let board = boards[i], key = board.id
         let address = board.target.addresses[board.machine.addressIndex % board.target.addresses.count]
         boards[i].machine.connecting(now: now)
-        links[key] = BoardLink(host: address, port: board.target.port, request: boardRequestLine(op: "subscribe"),
-                               queue: .main, onLine: { [weak self] line in
-            MainActor.assumeIsolated { self?.handle(line, key: key, address: address) }
+        generation += 1
+        let gen = generation
+        let link = BoardLink(host: address, port: board.target.port, request: boardRequestLine(op: "subscribe"),
+                             queue: .main, onLine: { [weak self] line in
+            MainActor.assumeIsolated {
+                guard let self, self.links[key]?.gen == gen else { return }
+                self.handle(line, key: key, address: address)
+            }
         }, onEnd: { [weak self] in
-            MainActor.assumeIsolated { self?.ended(key) }
+            MainActor.assumeIsolated {
+                guard let self, self.links[key]?.gen == gen else { return }
+                self.ended(key)
+            }
         })
+        links[key] = (link, gen)
     }
 
     private func handle(_ line: String, key: String, address: String) {
@@ -90,12 +103,17 @@ final class BoardStore {
         switch msg {
         case .snapshot(let host, _, let rows):
             let first = !boards[i].machine.isLive
+            let named = boards[i].hostName == nil && host != nil
             boards[i].rows = rows
             boards[i].hostName = host
             boards[i].note = nil
             boards[i].address = address
             boards[i].machine.heard(now: Date())
-            if first, configured.contains(where: { $0.host == key }) { fetchPeers(from: boards[i]) }
+            let isConfigured = configured.contains { $0.display == key }
+            if first, isConfigured { fetchPeers(from: boards[i]) }
+            // A peers answer can land before this board's first snapshot; now that it has a name,
+            // drop the peer target that is the same Mac (boardTargets' knownHostNames).
+            if named, isConfigured { retarget() }
         case .heartbeat:
             boards[i].machine.heard(now: Date())
         case .error(let code):
@@ -133,7 +151,8 @@ final class BoardStore {
         guard let board = boards.first(where: { $0.id == boardKey }) else { return sendErrorDescription("ECONNECT") }
         let address = board.address ?? board.target.addresses[0]
         do {
-            let line = try await BoardLink.request(sendRequestLine(id: row.sessionId, text: text), host: address, port: board.target.port)
+            let line = try await BoardLink.request(sendRequestLine(id: row.sessionId, text: text), host: address,
+                                                   port: board.target.port, timeout: sendRequestTimeout)
             switch decodeBoardLine(line) {
             case .result(true, _)?: return nil
             case .result(false, let code)?: return sendErrorDescription(code ?? "")

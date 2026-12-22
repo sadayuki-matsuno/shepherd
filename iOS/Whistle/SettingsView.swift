@@ -41,7 +41,7 @@ struct SettingsView: View {
                         ForEach(locales, id: \.self) { Text($0) }
                     }
                     Toggle("端末上の AI で整える・要約する", isOn: $useAI)
-                    Text(OnDeviceAI.unavailableReason(enabled: useAI) ?? "Apple Intelligence（端末上のモデル）を使えます")
+                    Text(OnDeviceAI.unavailableReason(localeId: localeId, enabled: useAI) ?? "Apple Intelligence（端末上のモデル）を使えます")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {
                     Text("音声")

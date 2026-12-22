@@ -96,7 +96,8 @@ struct VoiceSheet: View {
             raw = text
             draft = text
             cleaning = true
-            let (cleaned, note) = await OnDeviceAI.cleanup(text, label: row.label, context: row.prompt ?? row.lastMessage, enabled: useAI)
+            let (cleaned, note) = await OnDeviceAI.cleanup(text, label: row.label, context: row.prompt ?? row.lastMessage,
+                                                           localeId: localeId, enabled: useAI)
             cleaning = false
             cleanupNote = note
             if draft == text { draft = cleaned }   // don't overwrite an edit made meanwhile

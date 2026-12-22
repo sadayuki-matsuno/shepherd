@@ -31,6 +31,10 @@ final class SpeechRecognizer {
     func start(localeId: String) async {
         error = nil
         guard !isRecording, await authorize() else { return }
+        // A previous dictation may still be waiting for its final result: drop it, so its callback
+        // can't tear down (or overwrite) the one starting now.
+        task?.cancel()
+        teardown()
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)), recognizer.isAvailable else {
             error = "この言語（\(localeId)）の音声認識を使えません"
             return
@@ -58,7 +62,7 @@ final class SpeechRecognizer {
                 let text = result?.bestTranscription.formattedString
                 let done = error != nil || result?.isFinal == true
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.request === request else { return }   // a stale task's callback
                     if let text { self.transcript = text }
                     if done { self.teardown() }
                 }
@@ -97,24 +101,31 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     var spokenText: String?
 
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    @ObservationIgnored private var preparation: Task<Void, Never>?
 
     override init() {
         super.init()
         synthesizer.delegate = self
     }
 
-    func readAloud(_ row: BoardRow, localeId: String, useAI: Bool) async {
+    // Shaping can take seconds; stop() (or leaving the screen) cancels it, and a cancelled
+    // preparation never starts speaking.
+    func readAloud(_ row: BoardRow, localeId: String, useAI: Bool) {
         stop()
         guard let source = row.readAloudSource else {
             speak("読み上げる内容がありません", localeId: localeId)
             return
         }
         isPreparing = true
-        let (text, note) = await OnDeviceAI.speechText(for: source, label: row.label, state: row.state, enabled: useAI)
-        isPreparing = false
-        self.note = note
-        spokenText = text
-        speak(text, localeId: localeId)
+        preparation = Task {
+            let (text, note) = await OnDeviceAI.speechText(for: source, label: row.label, state: row.state,
+                                                           localeId: localeId, enabled: useAI)
+            guard !Task.isCancelled else { return }
+            isPreparing = false
+            self.note = note
+            spokenText = text
+            speak(text, localeId: localeId)
+        }
     }
 
     private func speak(_ text: String, localeId: String) {
@@ -129,6 +140,9 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func stop() {
+        preparation?.cancel()
+        preparation = nil
+        isPreparing = false
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
     }

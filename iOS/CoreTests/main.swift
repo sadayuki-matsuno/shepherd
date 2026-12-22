@@ -257,6 +257,48 @@ test("BoardLink.request: one line out, the first line back, over real TCP (loopb
     expect(failure != nil, "connection refused → BoardLinkError")
 }
 
+test("review fixes: a redialed link isn't dropped before its first snapshot") {
+    var m = ConnectionMachine(addressCount: 1)
+    let t = Date(timeIntervalSince1970: 10_000)
+    m.connecting(now: t)
+    m.heard(now: t)
+    expect(m.shouldDrop(now: t.addingTimeInterval(91)), "silent for 91 s → drop")
+    _ = m.ended(now: t.addingTimeInterval(91))
+    m.resume()
+    m.connecting(now: t.addingTimeInterval(92))
+    expect(!m.shouldDrop(now: t.addingTimeInterval(95)), "the new attempt gets its own 90 s")
+    expect(m.shouldDrop(now: t.addingTimeInterval(183)), "and is dropped if it stays silent")
+}
+
+test("review fixes: the same host on two ports is two targets with distinct keys") {
+    let p = parseHostList("studio\nstudio:5000\nstudio", defaultPort: 47619)
+    expectEq(p.hosts.count, 2)
+    let t = boardTargets(configured: p.hosts, peers: [], knownHostNames: [])
+    expectEq(t.map(\.key), ["studio", "studio:5000"])
+    expectEq(Set(t.map(\.key)).count, t.count, "keys are unique")
+    expectEq(t.map(\.port), [47619, 5000])
+}
+
+test("review fixes: a peer answer before the configured board's first snapshot doesn't duplicate it") {
+    let configured = [HostEndpoint(host: "studio.ts.net", port: 47619)]
+    let peers = [BoardPeer(host: "studio", hostName: "studio.local", addresses: ["100.70.1.7"], port: 47619, connected: true)]
+    let before = boardTargets(configured: configured, peers: peers, knownHostNames: [])
+    expectEq(before.map(\.key), ["studio.ts.net", "peer:studio"], "unknown yet: both")
+    let after = boardTargets(configured: configured, peers: peers, knownHostNames: ["studio.local"])
+    expectEq(after.map(\.key), ["studio.ts.net"], "once the configured board names itself, the peer goes")
+}
+
+test("review fixes: the send timeout outlasts the Mac's worst case; a timeout may still have delivered") {
+    expect(sendRequestTimeout > 60, "two queued sends on the slowest fixed path (3 × 10 s zellij commands each)")
+    expect(sendErrorDescription("ETIMEOUT").contains("届いている可能性"), "don't invite a blind resend")
+}
+
+test("review fixes: the on-device AI steps are Japanese-only") {
+    expectEq(onDeviceAILocaleReason("ja-JP"), nil)
+    expect(onDeviceAILocaleReason("en-US") != nil, "other locales fall back with a reason")
+    expect(onDeviceAILocaleReason("ja") != nil, "only ja-JP exactly")
+}
+
 if testFailures == 0 {
     print("OK — \(testAssertions) assertions passed")
     exit(0)

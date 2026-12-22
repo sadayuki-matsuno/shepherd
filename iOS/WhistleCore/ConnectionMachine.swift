@@ -58,9 +58,11 @@ struct ConnectionMachine {
     }
 
     // A subscription that is open but silent: the Mac slept or the path broke without a FIN.
+    // Measured from the later of the last line and this attempt's start — lastHeard survives a
+    // redial (the board stays dimmed, not blank), and a fresh attempt must get its own 90 s.
     func shouldDrop(now: Date) -> Bool {
-        guard isConnecting, let since = lastHeard ?? startedAt else { return false }
-        return now.timeIntervalSince(since) > boardStaleAfter
+        guard isConnecting, let startedAt else { return false }
+        return now.timeIntervalSince(max(lastHeard ?? startedAt, startedAt)) > boardStaleAfter
     }
 
     // The app came back to the foreground: don't sit out a backoff the user can't see the reason for.

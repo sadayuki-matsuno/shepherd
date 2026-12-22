@@ -35,7 +35,7 @@ struct ContentView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { voiceTarget = SessionRef(boardKey: board.id, row: row) }
                                 .swipeActions(edge: .leading) {
-                                    Button { Task { await speaker.readAloud(row, localeId: localeId, useAI: useAI) } } label: {
+                                    Button { speaker.readAloud(row, localeId: localeId, useAI: useAI) } label: {
                                         Label("読み上げ", systemImage: "speaker.wave.2")
                                     }.tint(.blue)
                                 }

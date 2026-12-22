@@ -58,8 +58,10 @@ and on Japanese locale support.
    fillers, and adds punctuation. The cleaned text appears in an editable field next to the raw
    transcript. Nothing is sent until you tap Send.
 
+The AI steps run only when the speech locale is ja-JP, because the prompts are Japanese.
+
 When the model can't be used (iOS older than 26, device not eligible, Apple Intelligence off, model
-still downloading, or the setting is off), whistle falls back. Read-aloud speaks the text with
+still downloading, a locale other than ja-JP, or the setting is off), whistle falls back. Read-aloud speaks the text with
 markdown stripped, cut at a sentence end (about 200 characters). Sending uses the raw transcript.
 A one-line reason is shown either way. The prompts live in `WhistleCore/Prompts.swift`, so they are
 easy to tune. FoundationModels is weak-linked (`OTHER_LDFLAGS` in `project.yml`), and every use is
@@ -74,6 +76,10 @@ The Mac decides where text can go, and refuses the rest with a reason. These ses
 - a live background worker (the cc-daemon `reply` op). This is verified for answering a blocked
   worker. Whether a worker that isn't blocked takes a new instruction this way has not been
   measured yet; if the daemon refuses, whistle shows the error.
+
+The phone waits up to 75 s for a send's result (`sendRequestTimeout` explains the Mac's worst
+case). A timeout means the text may still have been delivered, so check the session before
+resending.
 
 These do not: VS Code sessions, plain terminals, subagent cards, and finished background records.
 Line breaks become spaces, other control characters are refused, and text is limited to 4000

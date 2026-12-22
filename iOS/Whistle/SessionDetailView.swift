@@ -55,7 +55,7 @@ struct ReadAloudButton: View {
                     Label(speaker.isPreparing ? "読み上げを準備中…" : "読み上げを止める", systemImage: "stop.circle")
                 }
             } else {
-                Button { Task { await speaker.readAloud(row, localeId: localeId, useAI: useAI) } } label: {
+                Button { speaker.readAloud(row, localeId: localeId, useAI: useAI) } label: {
                     Label("読み上げる", systemImage: "speaker.wave.2")
                 }
             }

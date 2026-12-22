@@ -5,15 +5,17 @@ import FoundationModels
 
 // Apple's on-device model (Foundation Models — Apple Intelligence, iOS 26+) for the two text steps:
 // speech-friendly read-aloud text, and cleaning a dictated instruction. The app itself targets
-// iOS 17, so every model call is behind `#available(iOS 26)`; without the model (older iOS, device
-// not eligible, Apple Intelligence off, model still downloading, Japanese unsupported, or the
-// setting off) each step falls back — read-aloud to speechFallback (markdown stripped, cut at a
-// sentence end), sending to the raw transcript — and returns a one-line note saying why.
+// iOS 17, so every model call is behind `#available(iOS 26)`. Without the model (older iOS, device
+// not eligible, Apple Intelligence off, model still downloading, Japanese unsupported), with a
+// locale other than ja-JP (the prompts are Japanese), or with the setting off, each step falls
+// back — read-aloud to speechFallback (markdown stripped, cut at a sentence end), sending to the raw
+// transcript — and returns a one-line note saying why.
 // The prompts are WhistlePrompts (WhistleCore/Prompts.swift).
 enum OnDeviceAI {
     // nil = usable now; otherwise why not, in one line.
-    static func unavailableReason(enabled: Bool = true) -> String? {
+    static func unavailableReason(localeId: String, enabled: Bool = true) -> String? {
         guard enabled else { return "端末上の AI はオフ（設定）" }
+        if let reason = onDeviceAILocaleReason(localeId) { return reason }
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
             let model = SystemLanguageModel.default
@@ -43,8 +45,9 @@ enum OnDeviceAI {
     }
 
     // What to speak for a session's text, and why it isn't the model's version (nil = it is).
-    static func speechText(for source: String, label: String, state: SessionState, enabled: Bool) async -> (text: String, note: String?) {
-        if let reason = unavailableReason(enabled: enabled) { return (speechFallback(source), reason) }
+    static func speechText(for source: String, label: String, state: SessionState, localeId: String,
+                           enabled: Bool) async -> (text: String, note: String?) {
+        if let reason = unavailableReason(localeId: localeId, enabled: enabled) { return (speechFallback(source), reason) }
         do {
             let out = try await generate(instructions: WhistlePrompts.readAloudInstructions,
                                          prompt: WhistlePrompts.readAloudPrompt(label: label, state: state, text: source))
@@ -56,8 +59,9 @@ enum OnDeviceAI {
     }
 
     // The dictation as a clean instruction, or the raw transcript with the reason.
-    static func cleanup(_ raw: String, label: String, context: String?, enabled: Bool) async -> (text: String, note: String?) {
-        if let reason = unavailableReason(enabled: enabled) { return (raw, reason + " — 書き起こしをそのまま使います") }
+    static func cleanup(_ raw: String, label: String, context: String?, localeId: String,
+                        enabled: Bool) async -> (text: String, note: String?) {
+        if let reason = unavailableReason(localeId: localeId, enabled: enabled) { return (raw, reason + " — 書き起こしをそのまま使います") }
         do {
             let out = try await generate(instructions: WhistlePrompts.cleanupInstructions,
                                          prompt: WhistlePrompts.cleanupPrompt(transcript: raw, label: label, context: context))

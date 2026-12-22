@@ -56,6 +56,12 @@ enum WhistlePrompts {
     }
 }
 
+// The prompts and the read-aloud instructions are Japanese, so the AI steps run only for ja-JP;
+// any other locale falls back (stripped read-aloud, raw transcript) with this reason.
+func onDeviceAILocaleReason(_ localeId: String) -> String? {
+    localeId == "ja-JP" ? nil : "端末上の AI は日本語（ja-JP）のときだけ使います — \(localeId) では簡易処理"
+}
+
 // The model's answer as text to speak / show: trimmed, a wrapping code fence or quote pair removed.
 func cleanModelOutput(_ s: String) -> String {
     var t = s.trimmingCharacters(in: .whitespacesAndNewlines)

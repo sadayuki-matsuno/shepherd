@@ -181,6 +181,15 @@ func sendRequestLine(id: String, text: String) -> String {
     jsonLine(["proto": boardProtocolVersion, "op": "send", "id": id, "text": text])
 }
 
+// How long the phone waits for a send's result. The Mac answers only after delivery, and its
+// slowest path with a fixed number of steps is a single-pane zellij send: dump-layout, write-chars
+// and write, each a subprocess bounded by runCommand's 10 s timeout = 30 s (a Rex send is two
+// 10 s commands; the daemon reply 0.3 s). Sends run one at a time on the Mac (sendQueue), so one
+// send queued ahead doubles that: 60 s, plus margin. Shorter, and a slow but successful send reads
+// as a failure and gets resent — the instruction would arrive twice. (A multi-pane zellij send's
+// focus walk has more steps, but each is milliseconds unless zellij hangs.)
+let sendRequestTimeout: TimeInterval = 75
+
 // The Mac's refusal codes (planBoardSend, boardSendText, the server) in words.
 func sendErrorDescription(_ code: String) -> String {
     switch code {
@@ -193,7 +202,7 @@ func sendErrorDescription(_ code: String) -> String {
     case "EBADTEXT": return "制御文字を含む文は送れません"
     case "EPERM": return "Mac が拒否しました（Tailscale の同じユーザーではない、またはタグ付きノード）"
     case "EPROTO", "EBADOP": return "Mac の Shepherd が古く、送信に対応していません"
-    case "ETIMEOUT": return "Mac から応答がありません"
+    case "ETIMEOUT": return "Mac から結果が返りませんでした — 届いている可能性があります。セッションの様子を確認してから送り直してください"
     case "ECONNECT": return "Mac に接続できません（Tailscale が繋がっているか確認してください）"
     default: return "送信できませんでした（\(code)）"
     }
