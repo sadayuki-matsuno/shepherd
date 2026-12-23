@@ -19,8 +19,11 @@ import Foundation
 //                                   type the text into that LOCAL session + Enter — planBoardSend)
 //   anything else                 → {"proto":1,"type":"error","error":"EPROTO"|"EBADOP"|"EBADREQ"}
 //   (TCP, a peer that isn't this tailnet user → {"proto":1,"type":"error","error":"EPERM"}, closed)
-// Messages: {"proto":1,"type":"snapshot","host":<hostname>,"at":<epoch s>,"rows":[…]},
+// Messages: {"proto":1,"type":"snapshot","host":<hostname>,"name":<Computer Name>?,"at":<epoch s>,"rows":[…]},
 //           {"proto":1,"type":"heartbeat","at":<epoch s>}.
+// `host` is the Unix hostname and is what peers / de-duplication key on; `name` (additive, absent
+// when unknown) is the user-facing Computer Name — what a viewer titles the Mac with ("Mac" vs
+// "ma2no": a stock Mac's hostname can be the bare model name).
 // Only LOCAL rows are served: a remote row never goes back out, so two Macs watching each other
 // can't loop. Local-only facts (pid — only whether there is one, `hasProcess` — zellij session/pane, editor bundle id, config dir, the pane's
 // REX_SERVER path) are dropped — nothing on another Mac can use them. Pure functions here; the
@@ -128,6 +131,13 @@ func boardPeersPayload(_ states: [String: RemoteBoardState]) -> [[String: Any]] 
         if let n = s.hostName { o["hostName"] = n }
         return o
     }
+}
+
+func boardSnapshotLine(host: String, name: String?, at: Date, rows: [[String: Any]]) -> String {
+    var o: [String: Any] = ["proto": boardProtocolVersion, "type": "snapshot", "host": host,
+                            "at": at.timeIntervalSince1970, "rows": rows]
+    if let name, !name.isEmpty { o["name"] = name }
+    return boardLine(o)
 }
 
 func boardHeartbeatLine(at: Date) -> String {

@@ -10,13 +10,14 @@ final class BoardStore {
     struct MacBoard: Identifiable {
         let target: BoardTarget
         var machine: ConnectionMachine
-        var hostName: String?
+        var hostName: String?    // the snapshot's `host` — peer de-dup keys on it
+        var displayName: String? // the snapshot's `name` (Computer Name) — what the section shows
         var rows: [BoardRow] = []
         var note: String?
         var address: String?     // the address that answered last
 
         var id: String { target.key }
-        var title: String { hostName.map { $0.replacingOccurrences(of: ".local", with: "") } ?? target.title }
+        var title: String { displayName ?? hostName.map { $0.replacingOccurrences(of: ".local", with: "") } ?? target.title }
     }
 
     private(set) var boards: [MacBoard] = []
@@ -101,11 +102,12 @@ final class BoardStore {
     private func handle(_ line: String, key: String, address: String) {
         guard let i = boards.firstIndex(where: { $0.id == key }), let msg = decodeBoardLine(line) else { return }
         switch msg {
-        case .snapshot(let host, _, let rows):
+        case .snapshot(let host, let name, _, let rows):
             let first = !boards[i].machine.isLive
             let named = boards[i].hostName == nil && host != nil
             boards[i].rows = rows
             boards[i].hostName = host
+            boards[i].displayName = name
             boards[i].note = nil
             boards[i].address = address
             boards[i].machine.heard(now: Date())

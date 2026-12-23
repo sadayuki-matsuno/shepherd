@@ -6,10 +6,11 @@ import Network
 test("decodeBoardLine: the Mac encoder's snapshot (golden fixture from ./test.sh)") {
     let lines = fixture("snapshot.ndjson").split(separator: "\n").map(String.init)
     expectEq(lines.count, 2, "fixture present")
-    guard case .snapshot(let host, let at, let rows)? = decodeBoardLine(lines.first ?? "") else {
+    guard case .snapshot(let host, let name, let at, let rows)? = decodeBoardLine(lines.first ?? "") else {
         expect(false, "snapshot expected"); return
     }
     expectEq(host, "fixture-mac.local")
+    expectEq(name, "Fixture Mac", "the Computer Name rides next to the hostname")
     expectEq(at, 1_800_000_000)
     expectEq(rows.map(\.sessionId), ["fixture-1111-2222", "fixture-3333-4444", "fixture-1111-2222/subagents/agent-a1"])
     let r = rows[0]
@@ -52,7 +53,8 @@ test("decodeBoardLine: result / error / peers lines, junk and future protos") {
     expect(decodeBoardLine("garbage") == nil, "junk")
     expect(decodeBoardLine(#"{"proto":2,"type":"heartbeat","at":1}"#) == nil, "a future proto isn't guessed at")
     let partial = #"{"proto":1,"type":"snapshot","rows":[{"status":"idle"},{"sessionId":"ok","status":"idle"},7]}"#
-    if case .snapshot(_, _, let rows)? = decodeBoardLine(partial) {
+    if case .snapshot(_, let name, _, let rows)? = decodeBoardLine(partial) {
+        expect(name == nil, "an older Mac sends no name")
         expectEq(rows.map(\.sessionId), ["ok"], "malformed rows skipped")
         expectEq(rows.first?.label, "ok", "label falls back")
     } else { expect(false, "snapshot") }

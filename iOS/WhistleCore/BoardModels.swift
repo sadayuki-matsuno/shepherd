@@ -114,7 +114,7 @@ struct BoardPeer: Equatable {
 }
 
 enum BoardMessage {
-    case snapshot(host: String?, at: Double?, rows: [BoardRow])
+    case snapshot(host: String?, name: String?, at: Double?, rows: [BoardRow])   // name: the Computer Name
     case heartbeat(at: Double?)
     case result(ok: Bool, error: String?)
     case peers([BoardPeer])
@@ -127,7 +127,8 @@ func decodeBoardLine(_ line: String) -> BoardMessage? {
     switch obj["type"] as? String {
     case "snapshot":
         guard let raw = obj["rows"] as? [Any] else { return nil }
-        return .snapshot(host: obj["host"] as? String, at: obj["at"] as? Double,
+        return .snapshot(host: obj["host"] as? String, name: (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                         at: obj["at"] as? Double,
                          rows: raw.compactMap { ($0 as? [String: Any]).flatMap(boardRow) })
     case "heartbeat": return .heartbeat(at: obj["at"] as? Double)
     case "result": return .result(ok: obj["ok"] as? Bool ?? false, error: obj["error"] as? String)

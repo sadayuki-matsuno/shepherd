@@ -73,8 +73,8 @@ func whistleFixtureSnapshotLine() -> String {
     sub.isSubagent = true
     sub.parentSessionId = "fixture-1111-2222"
     let rows = boardRowsPayload([row, bg, sub])
-    return boardLine(["proto": boardProtocolVersion, "type": "snapshot", "host": "fixture-mac.local",
-                      "at": 1_800_000_000.0, "rows": rows])
+    return boardSnapshotLine(host: "fixture-mac.local", name: "Fixture Mac",
+                             at: Date(timeIntervalSince1970: 1_800_000_000), rows: rows)
 }
 
 func runBoardSendTests() {
@@ -201,6 +201,31 @@ func runBoardSendTests() {
         let peers = ask(#"{"proto":1,"op":"peers"}"#)
         expectEq(peers?["type"] as? String, "peers")
         expectEq((peers?["peers"] as? [[String: Any]])?.first?["host"] as? String, "studio")
+        server.stop()
+    }
+
+    test("boardSnapshotLine: carries the display name next to the hostname, omits it when unknown") {
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let named = object(boardSnapshotLine(host: "Mac", name: "ma2no", at: at, rows: []))
+        expectEq(named?["host"] as? String, "Mac", "host stays the hostname (peer de-dup keys on it)")
+        expectEq(named?["name"] as? String, "ma2no")
+        expectEq(named?["type"] as? String, "snapshot")
+        expectNil(object(boardSnapshotLine(host: "Mac", name: nil, at: at, rows: []))?["name"], "nil → no key")
+        expectNil(object(boardSnapshotLine(host: "Mac", name: "", at: at, rows: []))?["name"], "empty → no key")
+    }
+
+    test("BoardServer: snapshots carry the display name it was given") {
+        let path = (testTmpDir as NSString).appendingPathComponent("name.sock")
+        let server = BoardServer(path: path, hostName: "Mac", displayName: "ma2no")
+        expect(server.start(), "server binds")
+        server.publish(rows: [])
+        if let fd = dialUnix(path) {
+            sendLines(fd, #"{"proto":1,"op":"list"}"#)
+            let o = object(readOneLine(fd))
+            expectEq(o?["host"] as? String, "Mac")
+            expectEq(o?["name"] as? String, "ma2no")
+            close(fd)
+        } else { expect(false, "connect") }
         server.stop()
     }
 

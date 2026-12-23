@@ -41,6 +41,7 @@ private func setTimeout(_ fd: Int32, _ option: Int32, seconds: Int) {
 final class BoardServer {
     let path: String
     let hostName: String
+    let displayName: String?   // the Computer Name, sent as the snapshot's `name`
     private let queue = DispatchQueue(label: "shepherd.board.server")
     private var listenSource: DispatchSourceRead?
     private var tcpSources: [DispatchSourceRead] = []
@@ -65,9 +66,10 @@ final class BoardServer {
     var peers: (() -> [[String: Any]])?
     private let sendQueue = DispatchQueue(label: "shepherd.board.send")
 
-    init(path: String, hostName: String, maxPendingAuth: Int = 4) {
+    init(path: String, hostName: String, displayName: String? = nil, maxPendingAuth: Int = 4) {
         self.path = path
         self.hostName = hostName
+        self.displayName = displayName
         self.maxPendingAuth = maxPendingAuth
     }
 
@@ -210,8 +212,7 @@ final class BoardServer {
     }
 
     private func snapshotLine(_ at: Date) -> String {
-        boardLine(["proto": boardProtocolVersion, "type": "snapshot", "host": hostName,
-                   "at": at.timeIntervalSince1970, "rows": payload])
+        boardSnapshotLine(host: hostName, name: displayName, at: at, rows: payload)
     }
 
     private func broadcast(_ line: String) {
