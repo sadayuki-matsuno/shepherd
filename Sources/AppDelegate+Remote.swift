@@ -21,7 +21,7 @@ extension AppDelegate {
         // `host` stays the hostname (peers de-dup on it); the Computer Name is what a viewer shows.
         let server = BoardServer(path: (shepherdSupportDir as NSString).appendingPathComponent("board.sock"),
                                  hostName: host, displayName: SCDynamicStoreCopyComputerName(nil, nil) as String?)
-        // The write op (whistle, stage 3): the same delivery as the HUD's reply — the daemon's
+        // The write op (the iPhone app, stage 3): the same delivery as the HUD's reply — the daemon's
         // `reply` for a background worker, deliverText (zellij / Rex) otherwise. Runs on the
         // server's send queue; the board then refreshes so the phone sees the state flip.
         server.sender = { [weak self] row, route, text in

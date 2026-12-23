@@ -224,30 +224,30 @@
       <li><strong>注目</strong> — 別の Mac で応答待ちのセッションも、ローカルと同じくメニューバーアイコンのバッジとヘッダーの「応答待ち / 作業中」ピルに数えられ（そのホストの情報が新しい間）、カードには実際の質問が出ます。通知・スリープ防止・Stream Deck はこの Mac のセッションだけが対象です。</li>
     </ul>
 
-    <h2 id="whistle" lang="en">From an iPhone (whistle)</h2>
-    <h2 lang="ja">iPhone から（whistle）</h2>
+    <h2 id="iphone" lang="en">Shepherd for iPhone</h2>
+    <h2 lang="ja">Shepherd の iPhone アプリ</h2>
     <p lang="en">
-      <strong>whistle</strong> is an iPhone app in this repository (<code>iOS/</code>). It shows every Mac's board, one
-      section per Mac, titled with the Mac's name (its Computer Name). Tap a session and tap 話しはじめる once: whistle listens, reads
+      <strong>Shepherd for iPhone</strong> is an app in this repository (<code>iOS/</code>). It shows every Mac's board, one
+      section per Mac, titled with the Mac's name (its Computer Name). Tap a session and tap 話しはじめる once: the app listens, reads
       your words back and sends them to that session on a spoken yes, then reads the session's answer or question aloud —
       hands-free, with the screen locked. A blocked session's question is answered the same way. The phone runs the Tailscale
       app, signed in as the same Tailscale user, and connects straight to each Mac's port <code>47619</code>.
       The same <code>tailscale whois</code> check admits it, for reading and for sending; the Mac shows no
-      approval dialog. Enter one Mac in whistle's settings: that Mac lists the others it watches.
+      approval dialog. Enter one Mac in the app's settings: that Mac lists the others it watches.
     </p>
     <p lang="ja">
-      <strong>whistle</strong> はこのリポジトリにある iPhone アプリです（<code>iOS/</code>）。すべての Mac の盤面を
+      <strong>Shepherd の iPhone アプリ</strong>はこのリポジトリに含まれています（<code>iOS/</code>）。すべての Mac の盤面を
       Mac ごとのセクション（見出しは Mac のコンピュータ名）で表示します。セッションをタップして「話しはじめる」を1回押すと、話した内容を読み返し、
       「はい」と答えるとそのセッションへの新しい指示として送り、その後はセッションの返事や質問を読み上げます — 画面ロック中も手を使わずに続けられます。
       応答待ちのセッションへの回答も同じ操作です。iPhone には Tailscale アプリを入れて
       同じ Tailscale ユーザーでログインし、各 Mac のポート <code>47619</code> に直接接続します。読み取りも送信も
-      同じ <code>tailscale whois</code> の確認で受け付け、Mac 側に承認ダイアログは出ません。whistle の設定に Mac を
+      同じ <code>tailscale whois</code> の確認で受け付け、Mac 側に承認ダイアログは出ません。アプリの設定に Mac を
       1台入れれば、その Mac が見ている他の Mac も出てきます。
     </p>
     <ul lang="en">
       <li><strong>What a session accepts</strong> — a Rex pane, a single-pane zellij session or a zellij pane with an attached client (typed in + Enter, exactly like the HUD's Reply), and a live background worker (cc-daemon). VS Code sessions, plain terminals, subagent cards and finished records are refused with a reason. Line breaks become spaces, other control characters are refused, and the limit is 4000 characters. The Mac logs each send (from where, to which session, how long), never the text.</li>
       <li><strong>On-device AI</strong> — on iOS 26 with Apple Intelligence, the on-device model turns a session's text into a few spoken sentences before reading it aloud, and cleans your dictation into a clear instruction (shown next to the raw transcript, editable, never sent automatically). Without it, read-aloud speaks the text with markdown stripped and cut at a sentence end, and sending uses the raw transcript; a one-line reason says why.</li>
-      <li><strong>Hands-free mode</strong> — only for the session that is open. A pause of about 1.5 s ends what you say; whistle reads it back (「『…』を…に送ります。いいですか？」) and sends only on a clear yes (はい / うん / 送って / OK). No goes back to listening; silence or anything unclear does not send. After sending it watches that session: when it finishes it reads a short summary of the last message, when it asks it reads the question with its options, on an error it says so — then listens for about 12 seconds. The headset / AirPods button opens a listening window any time; 「終わり」 ends the mode, 「もう一度」 re-reads. It keeps the audio session and the microphone running for the whole mode so it works with the screen locked, and music pauses meanwhile. You can still edit the text and tap Send.</li>
+      <li><strong>Hands-free mode</strong> — only for the session that is open. A pause of about 1.5 s ends what you say; the app reads it back (「『…』を…に送ります。いいですか？」) and sends only on a clear yes (はい / うん / 送って / OK). No goes back to listening; silence or anything unclear does not send. After sending it watches that session: when it finishes it reads a short summary of the last message, when it asks it reads the question with its options, on an error it says so — then listens for about 12 seconds. The headset / AirPods button opens a listening window any time; 「終わり」 ends the mode, 「もう一度」 re-reads. It keeps the audio session and the microphone running for the whole mode so it works with the screen locked, and music pauses meanwhile. You can still edit the text and tap Send.</li>
       <li><strong>Building it</strong> — needs Xcode: see <code>iOS/README.md</code> (XcodeGen project, set your signing team and bundle ID).</li>
     </ul>
     <ul lang="ja">

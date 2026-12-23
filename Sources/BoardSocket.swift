@@ -58,7 +58,7 @@ final class BoardServer {
     private var payload: [[String: Any]] = []
     private var payloadKey = ""
     private var lastSentAt = Date.distantPast
-    // The write op (`send`, whistle): types the planned text into a local row, true = delivered.
+    // The write op (`send`, from the iPhone app): types the planned text into a local row, true = delivered.
     // Called on sendQueue — one send at a time, so two phones (or a phone and a retry) never
     // interleave keystrokes in a pane. nil = no sender wired: every send is EUNSUPPORTED.
     var sender: ((AgentRow, BoardSendRoute, String) -> Bool)?

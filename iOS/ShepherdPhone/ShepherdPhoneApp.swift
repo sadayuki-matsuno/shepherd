@@ -1,9 +1,9 @@
 import SwiftUI
 
-// whistle — talk to the Claude Code sessions on your Macs from an iPhone. Reads each Mac's
+// Shepherd for iPhone — talk to the Claude Code sessions on your Macs from an iPhone. Reads each Mac's
 // Shepherd board over Tailscale and sends dictated instructions with the board's `send` op.
 @main
-struct WhistleApp: App {
+struct ShepherdPhoneApp: App {
     @State private var store = BoardStore()
     @State private var speaker = Speaker()
     @Environment(\.scenePhase) private var scenePhase

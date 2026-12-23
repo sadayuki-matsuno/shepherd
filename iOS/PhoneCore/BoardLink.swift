@@ -71,7 +71,7 @@ final class BoardLink: @unchecked Sendable {
 
     // One request, its first line back. Throws BoardLinkError.code("ECONNECT" / "ETIMEOUT").
     static func request(_ line: String, host: String, port: UInt16, timeout: TimeInterval = 12) async throws -> String {
-        let queue = DispatchQueue(label: "whistle.board.request")
+        let queue = DispatchQueue(label: "shepherd.phone.board.request")
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
             var answered = false
             var link: BoardLink?

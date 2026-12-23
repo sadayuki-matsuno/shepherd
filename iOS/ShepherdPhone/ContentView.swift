@@ -64,7 +64,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("whistle")
+            .navigationTitle("Shepherd")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }

@@ -10,7 +10,7 @@ import FoundationModels
 // locale other than ja-JP (the prompts are Japanese), or with the setting off, each step falls
 // back — read-aloud to speechFallback (markdown stripped, cut at a sentence end), sending to the raw
 // transcript — and returns a one-line note saying why.
-// The prompts are WhistlePrompts (WhistleCore/Prompts.swift).
+// The prompts are PhonePrompts (PhoneCore/Prompts.swift).
 enum OnDeviceAI {
     // nil = usable now; otherwise why not, in one line.
     static func unavailableReason(localeId: String, enabled: Bool = true) -> String? {
@@ -49,8 +49,8 @@ enum OnDeviceAI {
                            enabled: Bool) async -> (text: String, note: String?) {
         if let reason = unavailableReason(localeId: localeId, enabled: enabled) { return (speechFallback(source), reason) }
         do {
-            let out = try await generate(instructions: WhistlePrompts.readAloudInstructions,
-                                         prompt: WhistlePrompts.readAloudPrompt(label: label, state: state, text: source))
+            let out = try await generate(instructions: PhonePrompts.readAloudInstructions,
+                                         prompt: PhonePrompts.readAloudPrompt(label: label, state: state, text: source))
             let text = cleanModelOutput(out ?? "")
             return text.isEmpty ? (speechFallback(source), "要約が空だったため簡易読み上げ") : (text, nil)
         } catch {
@@ -63,8 +63,8 @@ enum OnDeviceAI {
                         enabled: Bool) async -> (text: String, note: String?) {
         if let reason = unavailableReason(localeId: localeId, enabled: enabled) { return (raw, reason + " — 書き起こしをそのまま使います") }
         do {
-            let out = try await generate(instructions: WhistlePrompts.cleanupInstructions,
-                                         prompt: WhistlePrompts.cleanupPrompt(transcript: raw, label: label, context: context))
+            let out = try await generate(instructions: PhonePrompts.cleanupInstructions,
+                                         prompt: PhonePrompts.cleanupPrompt(transcript: raw, label: label, context: context))
             guard let cleaned = acceptCleanup(raw: raw, cleaned: out ?? "") else {
                 return (raw, "整形結果を採用しませんでした — 書き起こしをそのまま使います")
             }

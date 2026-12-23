@@ -1,8 +1,8 @@
 import Foundation
 
-// whistle (Rex stage 3): the board protocol's write op (`send`) and peer list (`peers`) — request
+// Shepherd for iPhone (Rex stage 3): the board protocol's write op (`send`) and peer list (`peers`) — request
 // parsing, text rules, target resolution / routing, the result line — plus the golden fixture the
-// iPhone app's WhistleCore tests decode (iOS/CoreTests/fixtures).
+// iPhone app's PhoneCore tests decode (iOS/CoreTests/fixtures).
 
 private func target(_ id: String, status: String = "idle", backend: Backend = .other,
                     zellijSession: String? = nil, zellijPaneId: String? = nil, zellijSendable: Bool = false,
@@ -51,8 +51,8 @@ private func object(_ line: String?) -> [String: Any]? {
     line?.data(using: .utf8).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
 }
 
-// The row and snapshot the golden fixture is made of: every field whistle reads, fixed values.
-func whistleFixtureSnapshotLine() -> String {
+// The row and snapshot the golden fixture is made of: every field the iPhone app reads, fixed values.
+func phoneFixtureSnapshotLine() -> String {
     var row = AgentRow(sessionId: "fixture-1111-2222", model: modelInfo(from: "claude-opus-5-5"), contextPct: 0.31,
                        status: "blocked", label: "lighthouse", cwd: "/Users/demo/src/lighthouse",
                        dirName: "lighthouse", dirPath: "src/lighthouse", branch: "main", changedFiles: 2,
@@ -244,10 +244,10 @@ func runBoardSendTests() {
 
     // The iPhone app decodes exactly what this encoder writes: iOS/test-core.sh reads this file.
     // Regenerate after a wire change with SHEPHERD_WRITE_FIXTURES=1 ./test.sh (then rerun both suites).
-    test("whistle fixtures: iOS/CoreTests/fixtures match the Mac encoder") {
+    test("iPhone fixtures: iOS/CoreTests/fixtures match the Mac encoder") {
         let dir = "iOS/CoreTests/fixtures"
         let want: [(String, String)] = [
-            ("snapshot.ndjson", whistleFixtureSnapshotLine() + "\n" + boardHeartbeatLine(at: Date(timeIntervalSince1970: 1_800_000_030)) + "\n"),
+            ("snapshot.ndjson", phoneFixtureSnapshotLine() + "\n" + boardHeartbeatLine(at: Date(timeIntervalSince1970: 1_800_000_030)) + "\n"),
             ("results.ndjson", [boardResultLine(error: nil), boardResultLine(error: "EUNSUPPORTED"),
                                 boardErrorLine("EPERM"),
                                 boardLine(["proto": 1, "type": "peers",

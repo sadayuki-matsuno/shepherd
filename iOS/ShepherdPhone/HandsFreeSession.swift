@@ -8,7 +8,7 @@ import Speech
 import UIKit
 #endif
 
-// Hands-free mode for the one open session: the audio side of HandsFreeMachine (WhistleCore/
+// Hands-free mode for the one open session: the audio side of HandsFreeMachine (PhoneCore/
 // HandsFree.swift decides; this performs). For the whole mode the audio session stays active and
 // the engine keeps the microphone running — that is what keeps the app alive with the screen locked
 // (UIBackgroundModes audio). Microphone audio reaches the recognizer only inside a listening window,
@@ -301,7 +301,7 @@ final class HandsFreeSession: NSObject, AVSpeechSynthesizerDelegate {
             }
             remoteTargets.append((command, target))
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "whistle ハンズフリー",
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "Shepherd ハンズフリー",
                                                            MPMediaItemPropertyArtist: label]
         #if os(iOS)
         UIApplication.shared.beginReceivingRemoteControlEvents()
@@ -323,7 +323,7 @@ final class HandsFreeSession: NSObject, AVSpeechSynthesizerDelegate {
         UIApplication.shared.endReceivingRemoteControlEvents()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         // Ended by voice with the screen locked: the scene already went to the background, so close
-        // the subscriptions here as WhistleApp would have (they redial on return).
+        // the subscriptions here as ShepherdPhoneApp would have (they redial on return).
         if UIApplication.shared.applicationState == .background { store?.stop() }
         #endif
         store?.keepAlive = false

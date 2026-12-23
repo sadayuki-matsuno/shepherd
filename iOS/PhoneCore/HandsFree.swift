@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Hands-free mode (the decisions; Whistle/HandsFreeSession.swift drives audio from them)
+// MARK: - Hands-free mode (the decisions; ShepherdPhone/HandsFreeSession.swift drives audio from them)
 //
 // After one tap on 話しはじめる the phone never needs touching again, for the one session that is
 // open: listen until a pause, clean the dictation, read it back and send only on a spoken yes, then

@@ -12,7 +12,7 @@ import Foundation
 //   {"proto":1,"op":"subscribe"}  → a snapshot line now, then a snapshot line per change and a
 //                                   heartbeat line when nothing changed for a while
 //   {"proto":1,"op":"peers"}      → {"proto":1,"type":"peers","peers":[{host,hostName?,addresses,port,
-//                                   connected}]} — the other Macs this one dials (whistle, stage 3)
+//                                   connected}]} — the other Macs this one dials (the iPhone app, stage 3)
 //   {"proto":1,"op":"send","id":<sessionId>,"text":<text>}
 //                                 → {"proto":1,"type":"result","ok":true} or
 //                                   {"proto":1,"type":"result","ok":false,"error":<code>} (the write op:
@@ -30,7 +30,7 @@ import Foundation
 // socket IO lives in BoardSocket.swift.
 //
 // The write op is authorized exactly like the reads (owner uid on board.sock; same tailnet user,
-// untagged, not this node, on TCP) — no per-device approval (whistle, user decision 2026-12-22).
+// untagged, not this node, on TCP) — no per-device approval (for the iPhone app, user decision 2026-12-22).
 
 let boardProtocolVersion = 1
 
@@ -71,7 +71,7 @@ func boardErrorLine(_ code: String) -> String {
     boardLine(["proto": boardProtocolVersion, "type": "error", "error": code])
 }
 
-// MARK: send (the write op, whistle — Rex stage 3)
+// MARK: send (the write op, for the iPhone app — Rex stage 3)
 
 // Longest text one send may carry, in characters (a dictated instruction is a few hundred).
 let boardSendTextLimit = 4000

@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-// WhistleCore tests — run with iOS/test-core.sh (macOS swiftc, no Xcode).
+// PhoneCore tests — run with iOS/test-core.sh (macOS swiftc, no Xcode).
 
 test("decodeBoardLine: the Mac encoder's snapshot (golden fixture from ./test.sh)") {
     let lines = fixture("snapshot.ndjson").split(separator: "\n").map(String.init)
@@ -231,16 +231,16 @@ test("truncateAtSentence: cut at a sentence end within the limit") {
     expectEq(speechFallback(String(repeating: "あいう。", count: 200)).count <= speechFallbackLimit, true)
 }
 
-test("WhistlePrompts: prompt assembly and model-output guards") {
-    let p = WhistlePrompts.readAloudPrompt(label: "lighthouse", state: .blocked, text: "Cap the retries at 5?")
+test("PhonePrompts: prompt assembly and model-output guards") {
+    let p = PhonePrompts.readAloudPrompt(label: "lighthouse", state: .blocked, text: "Cap the retries at 5?")
     expect(p.contains("lighthouse") && p.contains("Cap the retries at 5?"), "label and text in the prompt")
     expect(p.contains("質問"), "a blocked session's text is framed as a question")
     let long = String(repeating: "x", count: 10_000)
-    expect(WhistlePrompts.readAloudPrompt(label: "l", state: .idle, text: long).count < WhistlePrompts.inputLimit + 500,
+    expect(PhonePrompts.readAloudPrompt(label: "l", state: .idle, text: long).count < PhonePrompts.inputLimit + 500,
            "the input is clipped to fit the on-device context")
-    let c = WhistlePrompts.cleanupPrompt(transcript: "えーと テスト を 実行 して", label: "lighthouse", context: "Cap the retries?")
+    let c = PhonePrompts.cleanupPrompt(transcript: "えーと テスト を 実行 して", label: "lighthouse", context: "Cap the retries?")
     expect(c.contains("えーと テスト を 実行 して") && c.contains("Cap the retries?"), "transcript and context")
-    expect(!WhistlePrompts.readAloudInstructions.isEmpty && !WhistlePrompts.cleanupInstructions.isEmpty, "instructions")
+    expect(!PhonePrompts.readAloudInstructions.isEmpty && !PhonePrompts.cleanupInstructions.isEmpty, "instructions")
     expectEq(cleanModelOutput("「テストを実行してください。」\n"), "テストを実行してください。", "quotes stripped")
     expectEq(cleanModelOutput("```\nテスト\n```"), "テスト", "fence stripped")
     expectEq(acceptCleanup(raw: "えーとテスト実行して", cleaned: "テストを実行して。"), "テストを実行して。")

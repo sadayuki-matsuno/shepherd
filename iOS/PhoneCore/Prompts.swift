@@ -2,13 +2,13 @@ import Foundation
 
 // MARK: - On-device model prompts (all of them, in one place to tune)
 //
-// whistle asks Apple's on-device model (Foundation Models, iOS 26+ with Apple Intelligence) for two
+// Shepherd for iPhone asks Apple's on-device model (Foundation Models, iOS 26+ with Apple Intelligence) for two
 // things: (1) turn a session's text into a few spoken Japanese sentences before AVSpeechSynthesizer
 // reads it, (2) clean a dictated transcript into a clear instruction before the user sends it.
-// The model calls are in the app (Whistle/OnDeviceAI.swift); the wording and the guards on its
+// The model calls are in the app (ShepherdPhone/OnDeviceAI.swift); the wording and the guards on its
 // output are here, pure, so they are tested on the Mac (iOS/test-core.sh).
 
-enum WhistlePrompts {
+enum PhonePrompts {
     // The on-device model's context is small (4096 tokens, prompt + answer): longer input is clipped.
     static let inputLimit = 3000
 

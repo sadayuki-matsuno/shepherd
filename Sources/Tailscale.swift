@@ -12,7 +12,7 @@ import Foundation
 // "tagged-devices" user, which says nothing about who is on the other end. At most a few
 // authorizations (whois subprocesses) run at once; extra connections are closed. Fail closed throughout: no CLI, Tailscale not running, anything
 // unparseable → no listener, or the connection is dropped. The same decision admits the
-// write op (`send`, whistle — stage 3): a node of this tailnet user may type into this Mac's
+// write op (`send`, from the iPhone app — stage 3): a node of this tailnet user may type into this Mac's
 // sessions, as the user decided (no per-device approval). The ops are in BoardProtocol.swift.
 //
 // Why not `rex forward` (the first stage-2 transport): a forward is a tunnel BLOCK on the remote
