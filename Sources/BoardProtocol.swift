@@ -11,14 +11,26 @@ import Foundation
 //   {"proto":1,"op":"list"}       → one snapshot line, then the server closes
 //   {"proto":1,"op":"subscribe"}  → a snapshot line now, then a snapshot line per change and a
 //                                   heartbeat line when nothing changed for a while
+//   {"proto":1,"op":"peers"}      → {"proto":1,"type":"peers","peers":[{host,hostName?,addresses,port,
+//                                   connected}]} — the other Macs this one dials (the iPhone app, stage 3)
+//   {"proto":1,"op":"send","id":<sessionId>,"text":<text>}
+//                                 → {"proto":1,"type":"result","ok":true} or
+//                                   {"proto":1,"type":"result","ok":false,"error":<code>} (the write op:
+//                                   type the text into that LOCAL session + Enter — planBoardSend)
 //   anything else                 → {"proto":1,"type":"error","error":"EPROTO"|"EBADOP"|"EBADREQ"}
 //   (TCP, a peer that isn't this tailnet user → {"proto":1,"type":"error","error":"EPERM"}, closed)
-// Messages: {"proto":1,"type":"snapshot","host":<hostname>,"at":<epoch s>,"rows":[…]},
+// Messages: {"proto":1,"type":"snapshot","host":<hostname>,"name":<Computer Name>?,"at":<epoch s>,"rows":[…]},
 //           {"proto":1,"type":"heartbeat","at":<epoch s>}.
+// `host` is the Unix hostname and is what peers / de-duplication key on; `name` (additive, absent
+// when unknown) is the user-facing Computer Name — what a viewer titles the Mac with ("Mac" vs
+// "ma2no": a stock Mac's hostname can be the bare model name).
 // Only LOCAL rows are served: a remote row never goes back out, so two Macs watching each other
 // can't loop. Local-only facts (pid — only whether there is one, `hasProcess` — zellij session/pane, editor bundle id, config dir, the pane's
 // REX_SERVER path) are dropped — nothing on another Mac can use them. Pure functions here; the
 // socket IO lives in BoardSocket.swift.
+//
+// The write op is authorized exactly like the reads (owner uid on board.sock; same tailnet user,
+// untagged, not this node, on TCP) — no per-device approval (for the iPhone app, user decision 2026-12-22).
 
 let boardProtocolVersion = 1
 
@@ -28,7 +40,8 @@ let boardProtocolVersion = 1
 let remoteBoardStaleAfter: TimeInterval = 90
 
 enum BoardRequest: Equatable {
-    case list, subscribe
+    case list, subscribe, peers
+    case send(id: String, text: String)
     case invalid(String)   // the error code to answer with
 }
 
@@ -39,6 +52,10 @@ func parseBoardRequest(_ line: String) -> BoardRequest {
     switch obj["op"] as? String {
     case "list": return .list
     case "subscribe": return .subscribe
+    case "peers": return .peers
+    case "send":
+        guard let id = obj["id"] as? String, !id.isEmpty, let text = obj["text"] as? String else { return .invalid("EBADREQ") }
+        return .send(id: id, text: text)
     default: return .invalid("EBADOP")
     }
 }
@@ -52,6 +69,75 @@ func boardLine(_ obj: [String: Any]) -> String {
 
 func boardErrorLine(_ code: String) -> String {
     boardLine(["proto": boardProtocolVersion, "type": "error", "error": code])
+}
+
+// MARK: send (the write op, for the iPhone app — Rex stage 3)
+
+// Longest text one send may carry, in characters (a dictated instruction is a few hundred).
+let boardSendTextLimit = 4000
+
+enum BoardSendText: Equatable { case ok(String), refused(String) }
+
+// The text rules: each run of line breaks / tabs folds to one space (the HUD's reply field is a single
+// line too, and a newline typed into a TUI submits early), the ends are trimmed, and any other
+// control character (ESC, DEL, ^C, C1 …) refuses the whole text — it would drive the terminal, not
+// say something to the agent. EEMPTY / ETOOLONG / EBADTEXT.
+func boardSendText(_ raw: String) -> BoardSendText {
+    let folded = raw.replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespaces)
+    if folded.isEmpty { return .refused("EEMPTY") }
+    if folded.count > boardSendTextLimit { return .refused("ETOOLONG") }
+    if folded.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return .refused("EBADTEXT") }
+    return .ok(folded)
+}
+
+// terminal = deliverText (zellij write-chars / `rex send`, + Enter); daemon = the cc-daemon
+// socket's authed `reply` op (a background worker has no terminal).
+enum BoardSendRoute: Equatable { case terminal, daemon }
+enum BoardSendDecision { case deliver(AgentRow, BoardSendRoute, String), refuse(String) }
+
+// Which of this Mac's rows `id` names and how its text gets there — the same paths and the same
+// reachability as the HUD's reply (deliverText / sendable / replyable), never another Mac's row.
+// ENOROW: no such local row. EUNSUPPORTED: no way to type into it (VS Code, a plain terminal, a
+// zellij session with no safe pane, a subagent card). ENOTLIVE: a finished background record.
+func planBoardSend(id: String, text raw: String, rows: [AgentRow]) -> BoardSendDecision {
+    let text: String
+    switch boardSendText(raw) {
+    case .refused(let code): return .refuse(code)
+    case .ok(let t): text = t
+    }
+    guard let row = rows.first(where: { $0.sessionId == id && $0.remoteHost == nil }) else { return .refuse("ENOROW") }
+    if row.isSubagent { return .refuse("EUNSUPPORTED") }
+    if row.isBackground { return row.pid != nil ? .deliver(row, .daemon, text) : .refuse("ENOTLIVE") }
+    if row.backend == .rex, row.rexPane != nil { return .deliver(row, .terminal, text) }
+    if row.backend == .zellij, row.zellijSession != nil, row.zellijSendable || row.zellijPaneId != nil {
+        return .deliver(row, .terminal, text)
+    }
+    return .refuse("EUNSUPPORTED")
+}
+
+func boardResultLine(error: String?) -> String {
+    var o: [String: Any] = ["proto": boardProtocolVersion, "type": "result", "ok": error == nil]
+    if let error { o["error"] = error }
+    return boardLine(o)
+}
+
+// The `peers` answer: every other Mac whose board endpoint this one knows (RemoteBoardState's
+// addresses — from its board-endpoint.json), so a phone that knows one Mac finds the rest.
+func boardPeersPayload(_ states: [String: RemoteBoardState]) -> [[String: Any]] {
+    states.sorted { $0.key < $1.key }.compactMap { host, s in
+        guard let port = s.port, !s.addresses.isEmpty else { return nil }
+        var o: [String: Any] = ["host": host, "addresses": s.addresses, "port": Int(port), "connected": s.connected]
+        if let n = s.hostName { o["hostName"] = n }
+        return o
+    }
+}
+
+func boardSnapshotLine(host: String, name: String?, at: Date, rows: [[String: Any]]) -> String {
+    var o: [String: Any] = ["proto": boardProtocolVersion, "type": "snapshot", "host": host,
+                            "at": at.timeIntervalSince1970, "rows": rows]
+    if let name, !name.isEmpty { o["name"] = name }
+    return boardLine(o)
 }
 
 func boardHeartbeatLine(at: Date) -> String {

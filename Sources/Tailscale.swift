@@ -11,8 +11,9 @@ import Foundation
 // tailscaleBoardPeerAllowed). Tagged nodes are refused on either side: their user is the shared
 // "tagged-devices" user, which says nothing about who is on the other end. At most a few
 // authorizations (whois subprocesses) run at once; extra connections are closed. Fail closed throughout: no CLI, Tailscale not running, anything
-// unparseable → no listener, or the connection is dropped. The endpoint is read-only: the
-// protocol only has list / subscribe (parseBoardRequest).
+// unparseable → no listener, or the connection is dropped. The same decision admits the
+// write op (`send`, from the iPhone app — stage 3): a node of this tailnet user may type into this Mac's
+// sessions, as the user decided (no per-device approval). The ops are in BoardProtocol.swift.
 //
 // Why not `rex forward` (the first stage-2 transport): a forward is a tunnel BLOCK on the remote
 // Rex server, and a block has to live in some session — Shepherd had to create and keep a

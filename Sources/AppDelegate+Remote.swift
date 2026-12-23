@@ -1,4 +1,5 @@
 import AppKit
+import SystemConfiguration
 
 // Rex stage 2 (#39): this Mac's board goes out on board.sock and, to the other Macs, on TCP over
 // Tailscale (BoardServer + TailscaleBoardEndpoint, which also writes board-endpoint.json); every
@@ -17,8 +18,20 @@ extension AppDelegate {
         guard !routineFixtureMode else { return }
         var name = [CChar](repeating: 0, count: 256)
         let host = gethostname(&name, name.count) == 0 ? String(cString: name) : "unknown"
+        // `host` stays the hostname (peers de-dup on it); the Computer Name is what a viewer shows.
         let server = BoardServer(path: (shepherdSupportDir as NSString).appendingPathComponent("board.sock"),
-                                 hostName: host)
+                                 hostName: host, displayName: SCDynamicStoreCopyComputerName(nil, nil) as String?)
+        // The write op (the iPhone app, stage 3): the same delivery as the HUD's reply — the daemon's
+        // `reply` for a background worker, deliverText (zellij / Rex) otherwise. Runs on the
+        // server's send queue; the board then refreshes so the phone sees the state flip.
+        server.sender = { [weak self] row, route, text in
+            guard let self else { return false }
+            let ok = route == .daemon ? daemonReply(short: shortSessionId(row.sessionId), text: text)
+                                      : self.deliverText(text, to: row)
+            DispatchQueue.main.async { self.refresh() }
+            return ok
+        }
+        server.peers = { boardPeersPayload(RemoteBoardStore.shared.all()) }
         if !server.start() {
             FileHandle.standardError.write("board: couldn't serve \(server.path)\n".data(using: .utf8)!)
         }

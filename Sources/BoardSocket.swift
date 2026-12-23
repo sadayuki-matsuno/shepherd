@@ -41,6 +41,7 @@ private func setTimeout(_ fd: Int32, _ option: Int32, seconds: Int) {
 final class BoardServer {
     let path: String
     let hostName: String
+    let displayName: String?   // the Computer Name, sent as the snapshot's `name`
     private let queue = DispatchQueue(label: "shepherd.board.server")
     private var listenSource: DispatchSourceRead?
     private var tcpSources: [DispatchSourceRead] = []
@@ -57,10 +58,18 @@ final class BoardServer {
     private var payload: [[String: Any]] = []
     private var payloadKey = ""
     private var lastSentAt = Date.distantPast
+    // The write op (`send`, from the iPhone app): types the planned text into a local row, true = delivered.
+    // Called on sendQueue — one send at a time, so two phones (or a phone and a retry) never
+    // interleave keystrokes in a pane. nil = no sender wired: every send is EUNSUPPORTED.
+    var sender: ((AgentRow, BoardSendRoute, String) -> Bool)?
+    // The `peers` answer (boardPeersPayload of what this Mac watches). nil = an empty list.
+    var peers: (() -> [[String: Any]])?
+    private let sendQueue = DispatchQueue(label: "shepherd.board.send")
 
-    init(path: String, hostName: String, maxPendingAuth: Int = 4) {
+    init(path: String, hostName: String, displayName: String? = nil, maxPendingAuth: Int = 4) {
         self.path = path
         self.hostName = hostName
+        self.displayName = displayName
         self.maxPendingAuth = maxPendingAuth
     }
 
@@ -203,8 +212,7 @@ final class BoardServer {
     }
 
     private func snapshotLine(_ at: Date) -> String {
-        boardLine(["proto": boardProtocolVersion, "type": "snapshot", "host": hostName,
-                   "at": at.timeIntervalSince1970, "rows": payload])
+        boardSnapshotLine(host: hostName, name: displayName, at: at, rows: payload)
     }
 
     private func broadcast(_ line: String) {
@@ -259,15 +267,16 @@ final class BoardServer {
                         return
                     }
                 }
-                self?.handle(fd, tcp: authorize != nil)
+                self?.handle(fd, tcp: authorize != nil, peer: authorize != nil ? peerIP : "board.sock")
             }
         }
     }
 
-    private func handle(_ fd: Int32, tcp: Bool) {
+    private func handle(_ fd: Int32, tcp: Bool, peer: String) {
         var buf = [UInt8]()
         var byte: UInt8 = 0
-        while buf.count < 4096, read(fd, &byte, 1) == 1, byte != 10 { buf.append(byte) }
+        // 64 KB: a send of boardSendTextLimit characters is up to 16 KB of UTF-8 (+ JSON escapes).
+        while buf.count < 65536, read(fd, &byte, 1) == 1, byte != 10 { buf.append(byte) }
         let request = parseBoardRequest(String(decoding: buf, as: UTF8.self))
         queue.async { [self] in
             switch request {
@@ -277,6 +286,29 @@ final class BoardServer {
             case .list:
                 _ = writeLine(fd, self.snapshotLine(Date()))
                 close(fd)
+            case .peers:
+                _ = writeLine(fd, boardLine(["proto": boardProtocolVersion, "type": "peers", "peers": self.peers?() ?? []]))
+                close(fd)
+            case .send(let id, let text):
+                // Planned against the rows as published (queue state); delivered on sendQueue —
+                // the backends are subprocesses / socket round trips that must not stall pushes.
+                let decision = planBoardSend(id: id, text: text, rows: self.rows)
+                let sender = self.sender
+                self.sendQueue.async {
+                    let error: String?
+                    var how = "-"
+                    switch decision {
+                    case .refuse(let code): error = code
+                    case .deliver(let row, let route, let text):
+                        how = "\(route)"
+                        error = sender == nil ? "EUNSUPPORTED" : sender!(row, route, text) ? nil : "ESEND"
+                    }
+                    // Who, which row, how long — never the text itself.
+                    FileHandle.standardError.write(("board: send from \(peer) to \(id.prefix(8)) via \(how)"
+                        + " len=\(text.count) → \(error ?? "ok")\n").data(using: .utf8)!)
+                    _ = writeLine(fd, boardResultLine(error: error))
+                    close(fd)
+                }
             case .subscribe:
                 // (A TCP peer authorized while the listener was being closed isn't kept.)
                 guard !(tcp && self.tcpSources.isEmpty), writeLine(fd, self.snapshotLine(Date())) else { close(fd); return }
@@ -302,6 +334,8 @@ struct RemoteBoardState {
     var lastHeard: Date?           // last line of any kind (snapshot / heartbeat)
     var connected = false          // a subscription is open right now
     var note: String?              // why there's nothing to show (reachability / refusal), for the bar
+    var addresses: [String] = []   // where its board is dialed (its board-endpoint.json) — the `peers` op
+    var port: UInt16?
 }
 
 // Shared between the clients' reader threads (writers) and the main thread (reader). onChange is
@@ -394,7 +428,7 @@ final class BoardClient {
         if active { lock.unlock(); return }
         active = true
         lock.unlock()
-        store.update(host) { _ in }
+        store.update(host) { [addresses, port] in $0.addresses = addresses; $0.port = port }
         let t = Thread { [self] in run() }
         t.name = "shepherd.board.client.\(host)"
         t.start()
