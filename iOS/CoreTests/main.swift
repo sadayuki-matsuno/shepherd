@@ -82,6 +82,35 @@ test("BoardRow: state, prompt fallbacks, read-aloud source") {
     expectEq(row(["cwd": "/Users/me/src/shepherd"])?.cwdName, "shepherd")
 }
 
+test("partitionRecords: finished background records fold below the live sessions, never blocked") {
+    func row(_ id: String, _ o: [String: Any]) -> BoardRow {
+        var base: [String: Any] = ["sessionId": id, "status": "idle"]
+        base.merge(o) { $1 }
+        return boardRow(base)!
+    }
+    let rows = [
+        row("live-int", ["status": "working", "hasProcess": true]),
+        row("rec-blocked", ["status": "blocked", "isBackground": true, "hasProcess": false,
+                            "lastMessage": "Which one?"]),
+        row("bg-live", ["status": "blocked", "isBackground": true, "hasProcess": true, "needs": "pick"]),
+        row("old-mac-bg", ["status": "working", "isBackground": true]),   // an older Shepherd: no hasProcess
+        row("rec-working", ["status": "working", "isBackground": true, "hasProcess": false]),
+        row("rec-error", ["status": "error", "isBackground": true, "hasProcess": false]),
+    ]
+    let (live, records) = partitionRecords(rows)
+    expectEq(live.map(\.sessionId), ["live-int", "bg-live", "old-mac-bg"], "a peer without hasProcess stays live")
+    expectEq(records.map(\.sessionId), ["rec-blocked", "rec-working", "rec-error"], "order kept")
+    expect(records.allSatisfy(\.isFinishedRecord), "records")
+    expect(!live.contains(where: \.isFinishedRecord), "live")
+    expectEq(rows[1].state, .idle, "a dead record is never 応答待ち, whatever an older Mac says")
+    expectEq(rows[1].prompt, nil, "so no question line")
+    expectEq(rows[4].state, .idle, "nor working")
+    expectEq(rows[5].state, .error, "a failed record keeps its error")
+    expectEq(rows[2].state, .blocked, "a live worker's block is real")
+    expectEq(rows[3].state, .working, "an older peer's row is taken at its word")
+    expect(records.allSatisfy { !$0.canReceiveText }, "records can't take text")
+}
+
 test("LineBuffer: NDJSON framing across chunk boundaries") {
     var b = LineBuffer()
     expectEq(b.append(Data("{\"a\":1}\n{\"b\"".utf8)), ["{\"a\":1}"])

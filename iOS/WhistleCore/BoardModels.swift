@@ -36,7 +36,14 @@ struct BoardRow: Identifiable, Equatable {
 
     var id: String { sessionId }
 
+    // A background session whose process is gone (the Mac's archive-lane record). Only a Mac that
+    // sends hasProcess can say so — an older one's rows stay live, like the Mac's partitionRecords.
+    var isFinishedRecord: Bool { isBackground && hasProcess == false }
+
     var state: SessionState {
+        // Nobody can answer (or wait on) a process that no longer exists: a record is idle, or error
+        // if it failed — whatever an older Mac still reports for it.
+        if isFinishedRecord { return status == "error" ? .error : .idle }
         switch status {
         case "blocked": return .blocked
         case "working": return .working
@@ -103,6 +110,12 @@ func boardRow(_ o: [String: Any]) -> BoardRow? {
 // The rows a Mac section lists: sessions you can talk to, not their Agent-tool subagents.
 func sessionsToShow(_ rows: [BoardRow]) -> [BoardRow] {
     rows.filter { !$0.isSubagent }
+}
+
+// A Mac section's sessions split like the HUD's archive lane: the ones you can still talk to, and
+// the finished background records listed below them. Order is kept within each.
+func partitionRecords(_ rows: [BoardRow]) -> (live: [BoardRow], records: [BoardRow]) {
+    (rows.filter { !$0.isFinishedRecord }, rows.filter(\.isFinishedRecord))
 }
 
 struct BoardPeer: Equatable {

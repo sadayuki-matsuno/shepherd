@@ -1,7 +1,8 @@
 import SwiftUI
 
-// The board: one section per Mac (like the HUD), its sessions blocked-first. Tap a session to speak
-// an instruction to it (VoiceSheet); the info button opens the session screen; swipe to read aloud.
+// The board: one section per Mac (like the HUD), its sessions blocked-first, finished background
+// records folded below them. Tap a session to speak an instruction to it (VoiceSheet); the info
+// button opens the session screen; swipe to read aloud.
 struct ContentView: View {
     @Environment(BoardStore.self) private var store
     @Environment(Speaker.self) private var speaker
@@ -10,6 +11,7 @@ struct ContentView: View {
     @State private var voiceTarget: SessionRef?
     @State private var detailTarget: SessionRef?
     @State private var showSettings = false
+    @State private var expandedRecords: Set<String> = []   // board ids whose finished records are unfolded
 
     var body: some View {
         NavigationStack {
@@ -25,8 +27,8 @@ struct ContentView: View {
                 }
                 ForEach(store.boards) { board in
                     Section {
-                        let rows = sessionsToShow(board.rows).sorted(by: sessionOrder)
-                        if rows.isEmpty {
+                        let (rows, records) = partitionRecords(sessionsToShow(board.rows).sorted(by: sessionOrder))
+                        if rows.isEmpty && records.isEmpty {
                             Text(board.machine.isLive ? "セッションはありません" : (board.note ?? "接続中…"))
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
@@ -41,6 +43,22 @@ struct ContentView: View {
                                 }
                         }
                         .opacity(store.isStale(board) ? 0.45 : 1)
+                        // Finished background records, folded like the HUD's archive lane. Nothing
+                        // can be sent to them, so a tap opens the session screen, not the voice sheet.
+                        if !records.isEmpty {
+                            DisclosureGroup(isExpanded: Binding(
+                                get: { expandedRecords.contains(board.id) },
+                                set: { if $0 { expandedRecords.insert(board.id) } else { expandedRecords.remove(board.id) } })) {
+                                ForEach(records) { row in
+                                    SessionRowView(row: row) { detailTarget = SessionRef(boardKey: board.id, row: row) }
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { detailTarget = SessionRef(boardKey: board.id, row: row) }
+                                }
+                            } label: {
+                                Text("終了済み記録 \(records.count)").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            .opacity(store.isStale(board) ? 0.45 : 1)
+                        }
                     } header: {
                         BoardHeader(board: board, stale: store.isStale(board))
                     }

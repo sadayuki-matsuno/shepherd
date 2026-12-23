@@ -1,7 +1,10 @@
 # whistle — talk to your Claude Code sessions from an iPhone
 
 whistle is the iPhone companion to Shepherd. It shows every Mac's Shepherd board (one section per
-Mac, like the HUD, titled with the Mac's Computer Name). Tap a session, speak, check the text, and send it to that session as a new
+Mac, like the HUD, titled with the Mac's Computer Name). Finished background records fold into a
+collapsed "終了済み記録 N" row below each Mac's live sessions, like the HUD's archive lane; they never
+show as waiting for a response, and tapping one opens its session screen rather than the voice
+sheet. Tap a session, speak, check the text, and send it to that session as a new
 instruction. A blocked session's question gets its answer the same way. whistle can also read a
 session's question or last message aloud before you answer.
 
