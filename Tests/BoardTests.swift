@@ -657,6 +657,30 @@ func runBoardTests() {
         } else { expect(false, "snapshot expected") }
     }
 
+    test("parseBoardLine: a peer's finished record is never blocked or working, even from an unfixed peer (2026-12-23)") {
+        // A peer built before the local fix still sends its pid-less background record at the CLI's
+        // stale "blocked" — it must not count toward this Mac's waiting pill / badge.
+        func row(_ fields: String) -> AgentRow? {
+            let line = "{\"proto\":1,\"type\":\"snapshot\",\"rows\":[{\"sessionId\":\"e1\",\(fields)}]}"
+            guard case .snapshot(_, _, let rows)? = parseBoardLine(line, via: "studio") else { return nil }
+            return rows.first
+        }
+        let dead = row("\"status\":\"blocked\",\"isBackground\":true,\"hasProcess\":false,\"question\":\"Which?\",\"needs\":\"pick\",\"lastMessage\":\"Which one?\"")
+        expectEq(dead?.status, "idle", "finished record → idle")
+        expectNil(dead?.question, "its question is dropped")
+        expectNil(dead?.needs, "and the daemon decision")
+        expectEq(dead?.lastMessage, "Which one?", "the last message stays")
+        expectEq(row("\"status\":\"working\",\"isBackground\":true,\"hasProcess\":false")?.status, "idle")
+        expectEq(row("\"status\":\"error\",\"isBackground\":true,\"hasProcess\":false")?.status, "error",
+                 "a failed record keeps its error")
+        expectEq(row("\"status\":\"blocked\",\"isBackground\":true,\"hasProcess\":true,\"needs\":\"pick\"")?.status,
+                 "blocked", "a live peer worker's block is real")
+        expectEq(row("\"status\":\"blocked\",\"isBackground\":true")?.status, "blocked",
+                 "an older peer without hasProcess is taken at its word")
+        let counted = [dead].compactMap { $0 }
+        expectEq(attentionCount(rows: counted, routines: []), 0, "not in the badge")
+    }
+
     test("partitionRecords / parkedChip: remote background rows go by hasProcess; rm stays local-only") {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func remote(_ id: String, has: Bool?) -> AgentRow {

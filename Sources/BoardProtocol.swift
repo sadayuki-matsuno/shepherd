@@ -226,6 +226,14 @@ private func remoteRow(_ o: [String: Any], host: String) -> AgentRow? {
     row.remoteHost = host
     row.question = s("question")
     row.remoteHasProcess = o["hasProcess"] as? Bool
+    // A finished record (no process behind it on that Mac) is idle, or error, whatever the peer says
+    // — a peer built before liveStatus pinned records still sends the CLI's stale "blocked"
+    // (2026-12-23, CLAUDE.md landmine list). An older peer without hasProcess is taken at its word.
+    if row.isBackground, row.remoteHasProcess == false {
+        if row.status != "error" { row.status = "idle" }
+        row.question = nil
+        row.needs = nil
+    }
     return row
 }
 
