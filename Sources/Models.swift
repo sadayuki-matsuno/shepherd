@@ -428,7 +428,17 @@ func cliStatusAfterDaemonAbstains(hasJob: Bool, daemonStatus: String, registrySt
 // swapped out when the other two abstained (cliStatusAfterDaemonAbstains). The one composition both
 // fetchAgents' row builder and claudeAgentRow use — they used to assemble it separately and drifted
 // (daemon running + CLI blocked came out blocked in one and idle in the other).
+//
+// A background record with no process at all (no pid, no daemon job, no registry file — the case
+// removableRecord files into the archive lane) is a terminated record: idle, or error if it failed.
+// The CLI still reports whatever state it last guessed — "blocked" for a record whose worker died in
+// a reboot (measured 2026-12-23, CLAUDE.md landmine list) — and nobody can answer or wait on a
+// process that no longer exists. Decided here, before the transcript fallback, so an unanswered
+// AskUserQuestion in its transcript can't re-mark it blocked either.
 func liveStatus(daemon: DaemonJob?, registry: SessionRegistryEntry?, cli: ClaudeAgentEntry) -> String {
+    if cli.isBackground, cli.pid == nil, daemon == nil, registry == nil {
+        return statusFromClaudeAgent(cli) == "error" ? "error" : "idle"
+    }
     let daemonStatus = daemon.map(statusFromDaemon) ?? "unknown"
     let registryStatus = registry.map(statusFromRegistry) ?? "unknown"
     let cliStatus = cliStatusAfterDaemonAbstains(hasJob: daemon != nil, daemonStatus: daemonStatus,

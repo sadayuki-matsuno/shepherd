@@ -1014,6 +1014,38 @@ func runModelsTests() {
                  "a registry opinion outranks the CLI")
     }
 
+    test("liveStatus: a background record with no process is idle, whatever the CLI says (2026-12-23)") {
+        // Measured: after a reboot `claude agents --json --all` listed a finished background record
+        // with no pid at state "blocked" (no daemon job, no registry file). Nobody can answer a
+        // process that no longer exists, so the record must not show as response-needed (or working).
+        func record(_ state: String?, status: String? = nil, pid: Int32? = nil) -> ClaudeAgentEntry {
+            ClaudeAgentEntry(sessionId: "f35b0b7a-0000-0000-0000-000000000000", shortId: "f35b0b7a",
+                             isBackground: true, pid: pid, rawStatus: status, rawState: state,
+                             name: "n", cwd: "/x", startedAt: nil)
+        }
+        for state in ["blocked", "working", "running", "busy", "queued", "starting"] {
+            expectEq(liveStatus(daemon: nil, registry: nil, cli: record(state)), "idle",
+                     "pid-less record at \(state) → idle")
+            expectEq(claudeAgentRow(record(state), updatedAt: nil).status, "idle",
+                     "row builder agrees for \(state)")
+        }
+        expectEq(liveStatus(daemon: nil, registry: nil, cli: record(nil, status: "busy")), "idle")
+        expectEq(liveStatus(daemon: nil, registry: nil, cli: record("failed")), "error",
+                 "a failed record keeps its error")
+        // The idle verdict also keeps the transcript fallback from re-marking it blocked.
+        expectEq(statusAfterTranscriptFallback(liveStatus(daemon: nil, registry: nil, cli: record("blocked")),
+                                               hasJob: false, pending: { true }, turnActive: { true }), "idle")
+        // Unchanged: a live worker (pid, or a daemon job) and an interactive session.
+        expectEq(liveStatus(daemon: nil, registry: nil, cli: record("working", pid: 7)), "working")
+        let blockedJob = DaemonJob(short: "f35b0b7a", sessionId: "f35b0b7a-0000-0000-0000-000000000000",
+                                   state: "running", detail: nil, needs: "pick one", name: nil)
+        expectEq(liveStatus(daemon: blockedJob, registry: nil, cli: record("blocked")), "blocked",
+                 "a daemon job means the worker is alive — its needs still block")
+        let interactive = ClaudeAgentEntry(sessionId: "s", shortId: "s", isBackground: false, pid: nil,
+                                           rawStatus: "busy", rawState: nil, name: nil, cwd: "/x", startedAt: nil)
+        expectEq(liveStatus(daemon: nil, registry: nil, cli: interactive), "working")
+    }
+
     test("statusAfterTranscriptFallback: the transcript speaks only for job-less rows (2026-09-30)") {
         // A background worker flushes its assistant lines when the turn completes, so its
         // transcript tail lags a turn behind: a mid-turn worker would read as idle and grow the
