@@ -35,3 +35,5 @@ targets:
         NSMicrophoneUsageDescription: 声でセッションに指示を送るためにマイクを使います。
         NSSpeechRecognitionUsageDescription: 話した指示を文字にするために音声認識を使います。
         NSLocalNetworkUsageDescription: Tailscale 経由で Mac の Shepherd に接続します。
+        # Hands-free mode keeps listening and speaking with the screen locked (Whistle/HandsFreeSession.swift).
+        UIBackgroundModes: [audio]

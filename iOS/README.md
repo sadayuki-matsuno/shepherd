@@ -4,9 +4,10 @@ whistle is the iPhone companion to Shepherd. It shows every Mac's Shepherd board
 Mac, like the HUD, titled with the Mac's Computer Name). Finished background records fold into a
 collapsed "終了済み記録 N" row below each Mac's live sessions, like the HUD's archive lane; they never
 show as waiting for a response, and tapping one opens its session screen rather than the voice
-sheet. Tap a session, speak, check the text, and send it to that session as a new
-instruction. A blocked session's question gets its answer the same way. whistle can also read a
-session's question or last message aloud before you answer.
+sheet. Tap a session and tap 話しはじめる once: whistle listens, reads your words back, sends them
+on a spoken "はい", and then reads that session's answer or question aloud — hands-free, with the
+phone in a pocket and the screen locked (see "Hands-free mode"). You can also edit the text and tap
+Send yourself. A blocked session's question gets its answer the same way.
 
 ```
 iPhone (whistle) ──Tailscale VPN──▶ Mac: Shepherd board port 47619 ──▶ zellij / Rex pane / cc-daemon
@@ -43,8 +44,8 @@ build settings there. The plain `WhistleCore/` sources compile with the macOS `s
 
 | Path | What |
 |---|---|
-| `WhistleCore/` | Pure Swift (Foundation, plus Network.framework in `BoardLink.swift`). Board protocol decoding, line framing, request lines, host list parsing, the connection state machine, read-aloud fallback text, and the on-device model prompts (`Prompts.swift`). |
-| `Whistle/` | The SwiftUI app: board list, session screen, voice sheet, settings, `SpeechRecognizer` / `Speaker`, and `OnDeviceAI` (the model calls). |
+| `WhistleCore/` | Pure Swift (Foundation, plus Network.framework in `BoardLink.swift`). Board protocol decoding, line framing, request lines, host list parsing, the connection state machine, read-aloud fallback text, the on-device model prompts (`Prompts.swift`), and the hands-free mode's state machine and Japanese command parsing (`HandsFree.swift`). |
+| `Whistle/` | The SwiftUI app: board list, session screen, voice sheet, settings, `Speaker` (read aloud), `HandsFreeSession` (the hands-free mode's audio: recognition, speech, headset button), and `OnDeviceAI` (the model calls). |
 | `CoreTests/` | WhistleCore tests. `fixtures/` is written by the Mac suite from Shepherd's own encoder (`SHEPHERD_WRITE_FIXTURES=1 ./test.sh`), and `./test.sh` fails while it is stale. The two sides can't drift apart. |
 | `test-core.sh` | Runs the WhistleCore tests with the macOS `swiftc` (no Xcode needed). It then typechecks the app UI against the macOS 26 SDK. That catches API mistakes, but it is not an iOS build. |
 
@@ -59,7 +60,8 @@ and on Japanese locale support.
    markdown, and keeps technical terms.
 2. **Clean up before sending.** After you dictate, the model fixes recognition errors, removes
    fillers, and adds punctuation. The cleaned text appears in an editable field next to the raw
-   transcript. Nothing is sent until you tap Send.
+   transcript, and is what hands-free mode reads back. Nothing is sent until you say yes to the
+   readback or tap Send.
 
 The AI steps run only when the speech locale is ja-JP, because the prompts are Japanese.
 
@@ -69,6 +71,52 @@ markdown stripped, cut at a sentence end (about 200 characters). Sending uses th
 A one-line reason is shown either way. The prompts live in `WhistleCore/Prompts.swift`, so they are
 easy to tune. FoundationModels is weak-linked (`OTHER_LDFLAGS` in `project.yml`), and every use is
 behind `#available(iOS 26)`.
+
+## Hands-free mode
+
+The voice sheet's 話しはじめる starts hands-free mode for the session that is open, and only for
+it: no other session is ever announced. The sheet shows "ハンズフリー中" with a 終了 button while
+it runs. After that one tap, nothing needs touching:
+
+1. **Listen.** A short system sound marks the start and the end of listening. Speak; a pause of
+   about 1.5 s with no new words ends the utterance ("話し終わった" on screen does the same).
+2. **Confirm.** The dictation is cleaned by the on-device model (or used raw) and read back:
+   「『…』を<session>に送ります。いいですか？」. Only a clear yes (はい / うん / 送って / お願い /
+   OK …) sends, and only when the whole reply is yes words (「うん、送って」 yes; 「ええと」 or
+   「それでは困る」 not). No (いいえ / 違う / やり直し / 待って / やめて, anywhere in the reply) goes back
+   to listening. Silence or anything unclear
+   does **not** send: whistle says 「送信をやめました」 and waits. The cleaned text also appears in
+   the editable field, so you can still fix it and tap Send.
+3. **Watch.** After sending, whistle follows that session on the board. When it finishes (leaves
+   working for idle) it reads a short summary of the last message; when it asks something it reads
+   the question with its numbered options; on an error it says so. After each announcement it
+   listens for about 12 s, so you can answer right away; if you say nothing it waits quietly for the
+   session's next change.
+4. **Speak up any time.** The headset / AirPods play-pause button opens a listening window (as
+   does 話す on screen). 「終わり」/「終了」 while listening ends the mode;
+   「もう一度」/「読んで」 re-reads the last announcement (or, while confirming, the readback).
+
+It keeps working with the screen locked: the app has the `audio` background mode, and for the
+whole mode the audio session (`.playAndRecord`, Bluetooth HFP, speaker by default) stays active
+with the microphone running, which is what keeps iOS from suspending it. The microphone audio goes
+to the recognizer only inside a listening window — each window is its own recognition request,
+on-device when the locale supports it — and never while whistle is speaking, so it can't hear
+itself. The board subscription stays open in the background meanwhile. 終了, 「終わり」, or closing
+the sheet stops the audio, the recognition and the headset button handling.
+
+The session is not mixable, so music or a podcast pauses while the mode is on; that is what makes
+whistle the Now Playing app that receives the headset button. The logic (states, commands, which
+change of the row is announced) is `WhistleCore/HandsFree.swift`, tested on the Mac; the audio is
+`Whistle/HandsFreeSession.swift`.
+
+**Needs a real iPhone to verify** (the simulator can't): listening and speaking with the screen
+locked and the app in the background, over minutes of quiet waiting; whether the AirPods / headset
+button reaches whistle while the microphone is in use over Bluetooth HFP (iOS may keep the button
+for the call-style route — if it doesn't arrive, use 話す on screen or wait for the next
+announcement's listening window); the earcons during recording; on-device recognition's
+end-of-speech behaviour in Japanese (it may report "no speech" early in a quiet window, which closes
+the window as silence); recovery after a phone call or Siri interrupts the audio, and after AirPods
+connect or disconnect mid-mode; and how well the yes / no words are recognised outdoors.
 
 ## What a session accepts
 

@@ -330,6 +330,192 @@ test("review fixes: the on-device AI steps are Japanese-only") {
     expect(onDeviceAILocaleReason("ja") != nil, "only ja-JP exactly")
 }
 
+
+// MARK: - Hands-free mode
+
+test("hands-free: Japanese commands — yes / no / exit / repeat, only for short utterances") {
+    for t in ["はい", "はい。", "うん", "うん、送って", "送って", "お願いします", "OK", "ok です", "オッケー", "いいよ", "どうぞ"] {
+        expectEq(handsFreeCommand(t), .yes, t)
+    }
+    for t in ["いいえ", "いや", "違う", "ちがいます", "やり直し", "やり直して", "だめ", "送らないで", "キャンセル"] {
+        expectEq(handsFreeCommand(t), .no, t)
+    }
+    for t in ["終わり", "終了", "おしまい", "ハンズフリー終了", "終わりにして"] { expectEq(handsFreeCommand(t), .exit, t) }
+    for t in ["もう一度", "もう一回", "もう1回", "読んで", "もう一度読んで", "繰り返して"] { expectEq(handsFreeCommand(t), .repeatLast, t) }
+    expectEq(handsFreeCommand("いいえ、違う"), .no, "いいえ isn't read as いい")
+    expect(handsFreeCommand("はいやって") != .no, "いや inside はいやって is not a no")
+    for t in ["ええと", "えーと", "それでは困る", "はいはいどうかな", "送るかどうか"] { expectEq(handsFreeCommand(t), nil, "not a clear yes: \(t)") }
+    for t in ["送るのやめて", "いいや", "ちょっと待って", "うーん待って"] { expectEq(handsFreeCommand(t), .no, t) }
+    expectEq(handsFreeCommand("テストを全部流して結果を教えて"), nil, "an instruction is not a command")
+    expectEq(handsFreeCommand("処理を終了させるコードを書いてください"), nil, "a long instruction mentioning 終了 doesn't exit")
+    expectEq(handsFreeCommand("テストが終わったら教えて"), nil)
+    expectEq(handsFreeCommand("えっと"), nil, "unclear")
+    expectEq(handsFreeCommand(""), nil)
+}
+
+test("hands-free: end of utterance by silence, empty windows time out") {
+    let t0 = Date(timeIntervalSince1970: 1000)
+    expectEq(handsFreeListenOutcome(transcript: "", lastChange: nil, started: t0, now: t0.addingTimeInterval(5), window: 12), .keepListening)
+    expectEq(handsFreeListenOutcome(transcript: " ", lastChange: nil, started: t0, now: t0.addingTimeInterval(12), window: 12), .silence)
+    expectEq(handsFreeListenOutcome(transcript: "テスト", lastChange: t0.addingTimeInterval(13), started: t0,
+                                    now: t0.addingTimeInterval(14), window: 12), .keepListening, "speech keeps the window open")
+    expectEq(handsFreeListenOutcome(transcript: "テスト", lastChange: t0.addingTimeInterval(13), started: t0,
+                                    now: t0.addingTimeInterval(14.5), window: 12), .utterance, "1.5 s with no new partial")
+    expectEq(handsFreeListenOutcome(transcript: "ずっと話す", lastChange: t0.addingTimeInterval(49.9), started: t0,
+                                    now: t0.addingTimeInterval(50), window: 12), .utterance, "capped under the per-request limit")
+}
+
+test("hands-free: which change of the watched row is announced") {
+    func row(_ status: String, last: String? = nil, question: String? = nil) -> BoardRow {
+        var r = BoardRow(sessionId: "s1", status: status, label: "lighthouse", cwd: "/x/lighthouse")
+        r.lastMessage = last; r.question = question
+        return r
+    }
+    expectEq(handsFreeAnnouncement(from: row("working"), to: row("idle", last: "終わりました"), awaitingResult: false), .finished)
+    expectEq(handsFreeAnnouncement(from: row("blocked", question: "Q"), to: row("idle"), awaitingResult: false), .finished)
+    expectEq(handsFreeAnnouncement(from: row("working"), to: row("blocked", question: "どれ？\n  1. A\n  2. B"), awaitingResult: false),
+             .question("どれ？\n  1. A\n  2. B"))
+    expectEq(handsFreeAnnouncement(from: row("blocked", question: "Q1"), to: row("blocked", question: "Q2"), awaitingResult: false),
+             .question("Q2"), "a new question while still blocked")
+    expectEq(handsFreeAnnouncement(from: row("blocked", question: "Q1"), to: row("blocked", question: "Q1"), awaitingResult: false), nil)
+    expectEq(handsFreeAnnouncement(from: row("working"), to: row("error"), awaitingResult: false), .failed)
+    expectEq(handsFreeAnnouncement(from: row("error"), to: row("error"), awaitingResult: false), nil)
+    expectEq(handsFreeAnnouncement(from: row("idle"), to: row("working"), awaitingResult: true), nil, "starting work is not announced")
+    expectEq(handsFreeAnnouncement(from: row("working"), to: row("working", last: "途中"), awaitingResult: true), nil)
+    expectEq(handsFreeAnnouncement(from: row("idle", last: "前"), to: row("idle", last: "後"), awaitingResult: true), .finished,
+             "a turn too quick for the board to show working, after our send")
+    expectEq(handsFreeAnnouncement(from: row("idle", last: "前"), to: row("idle", last: "後"), awaitingResult: false), nil)
+    expectEq(handsFreeAnnouncement(from: row("idle"), to: row("idle"), awaitingResult: true), nil)
+}
+
+test("hands-free: spoken texts") {
+    expectEq(handsFreeReadback("テストを流して", label: "lighthouse"), "『テストを流して』をlighthouseに送ります。いいですか？")
+    let q = handsFreeQuestionSpeech("どちらにしますか？\n  1. **A** — 速い\n  2. B\n  （複数選択可）")
+    expect(q.contains("どちらにしますか？"), "the question")
+    expect(q.contains("1番、A — 速い"), "options read with their number: \(q)")
+    expect(q.contains("2番、B"), "every option")
+    expect(!q.contains("**"), "markdown stripped")
+    expect(handsFreeQuestionSpeech(String(repeating: "あ。", count: 400)).count <= 400, "bounded")
+}
+
+test("hands-free machine: dictate → readback → yes sends, then waits for the session") {
+    var m = HandsFreeMachine(label: "lighthouse")
+    expectEq(m.phase, .ended, "at rest")
+    expectEq(m.handle(.start), [.listen(window: handsFreeFirstWindow)])
+    expectEq(m.phase, .listening(.instruction))
+    expectEq(m.handle(.heard("てすとをながして")), [.cleanup("てすとをながして")])
+    expectEq(m.phase, .cleaning)
+    expectEq(m.handle(.cleaned("テストを流して")), [.speak(handsFreeReadback("テストを流して", label: "lighthouse"))])
+    expectEq(m.handle(.spoken), [.listen(window: handsFreeAnswerWindow)])
+    expectEq(m.phase, .listening(.answer("テストを流して")))
+    expectEq(m.handle(.heard("はい")), [.send("テストを流して")])
+    expectEq(m.phase, .sending)
+    expect(m.awaitingResult, "awaited from the start of the send: a quick answer can land before the result")
+    expectEq(m.handle(.sentByHand), [], "tapping 送信 during the spoken send can't send it twice")
+    expectEq(m.handle(.headset), [], "busy sending")
+    expectEq(m.handle(.sent(error: nil)), [.speak("送りました")])
+    expectEq(m.handle(.spoken), [])
+    expectEq(m.phase, .quiet)
+    expect(m.awaitingResult, "a reply is expected")
+}
+
+test("hands-free machine: no / silence / unclear / repeat / exit while confirming") {
+    var m = HandsFreeMachine(label: "L")
+    _ = m.handle(.start); _ = m.handle(.heard("a")); _ = m.handle(.cleaned("A")); _ = m.handle(.spoken)
+    expectEq(m.handle(.heard("もう一度")), [.speak(handsFreeReadback("A", label: "L"))], "re-reads the readback")
+    expectEq(m.handle(.spoken), [.listen(window: handsFreeAnswerWindow)])
+    expectEq(m.handle(.heard("違う")), [.speak("言い直してください")])
+    expectEq(m.handle(.spoken), [.listen(window: handsFreeListenWindow)])
+    expectEq(m.phase, .listening(.instruction), "no → dictate again")
+
+    _ = m.handle(.heard("b")); _ = m.handle(.cleaned("B")); _ = m.handle(.spoken)
+    expectEq(m.handle(.silence), [.speak("送信をやめました")], "silence never sends")
+    expectEq(m.handle(.spoken), [])
+    expectEq(m.phase, .quiet)
+    expect(!m.awaitingResult, "nothing was sent")
+
+    _ = m.handle(.headset); _ = m.handle(.heard("c")); _ = m.handle(.cleaned("C")); _ = m.handle(.spoken)
+    expectEq(m.handle(.heard("えっと")), [.speak("送信をやめました")], "unclear never sends")
+    _ = m.handle(.spoken)
+
+    _ = m.handle(.headset); _ = m.handle(.heard("d")); _ = m.handle(.cleaned("D")); _ = m.handle(.spoken)
+    expectEq(m.handle(.heard("終わり")), [.speak("ハンズフリーを終了します")])
+    expectEq(m.handle(.headset), [], "the goodbye can't be cut short into listening")
+    expectEq(m.handle(.spoken), [.end])
+    expectEq(m.phase, .ended)
+}
+
+test("hands-free machine: exit / repeat while listening for an instruction; silence goes quiet") {
+    var m = HandsFreeMachine(label: "L")
+    _ = m.handle(.start)
+    expectEq(m.handle(.heard("読んで")), [.speak("まだ読み上げた内容はありません")])
+    _ = m.handle(.spoken)
+    expectEq(m.handle(.silence), [], "nothing said → quiet-wait")
+    expectEq(m.phase, .quiet)
+    expectEq(m.handle(.heard("x")), [], "not listening: ignored")
+    expectEq(m.handle(.cleaned("x")), [], "stale results are ignored")
+    expectEq(m.handle(.headset), [.listen(window: handsFreeListenWindow)], "headset button opens a window")
+    expectEq(m.handle(.heard("終了")), [.speak("ハンズフリーを終了します")])
+    expectEq(m.handle(.spoken), [.end])
+}
+
+test("hands-free machine: announcements — queued until quiet, then a listening window") {
+    func row(_ status: String, last: String? = nil, question: String? = nil) -> BoardRow {
+        var r = BoardRow(sessionId: "s1", status: status, label: "L", cwd: "/x/L")
+        r.lastMessage = last; r.question = question
+        return r
+    }
+    var m = HandsFreeMachine(label: "L")
+    _ = m.handle(.start); _ = m.handle(.heard("a")); _ = m.handle(.cleaned("A")); _ = m.handle(.spoken)
+    _ = m.handle(.heard("はい")); _ = m.handle(.sent(error: nil))
+    expectEq(m.handle(.rowChanged(old: row("idle"), new: row("working"))), [])
+    expectEq(m.handle(.rowChanged(old: row("working"), new: row("idle", last: "done"))), [],
+             "mid-speech: held until the current speech ends")
+    expectEq(m.handle(.spoken), [.prepare(.finished)])
+    expectEq(m.phase, .preparing)
+    expect(!m.awaitingResult, "the result came")
+    expectEq(m.handle(.announcementReady("L が終わりました。")), [.speak("L が終わりました。")])
+    expectEq(m.handle(.spoken), [.listen(window: handsFreeListenWindow)])
+    expectEq(m.handle(.silence), [])
+    expectEq(m.phase, .quiet)
+    expectEq(m.handle(.rowChanged(old: row("idle"), new: row("blocked", question: "Q?"))), [.prepare(.question("Q?"))],
+             "quiet: announced at once")
+    _ = m.handle(.announcementReady("L から質問です。Q?"))
+    _ = m.handle(.spoken)
+    expectEq(m.handle(.heard("もう一度")), [.speak("L から質問です。Q?")], "repeat re-reads the last announcement")
+}
+
+test("hands-free machine: send failure, headset interrupting speech, the 終了 button, a send by hand") {
+    var m = HandsFreeMachine(label: "L")
+    _ = m.handle(.start); _ = m.handle(.heard("a")); _ = m.handle(.cleaned("A")); _ = m.handle(.spoken); _ = m.handle(.heard("送って"))
+    expectEq(m.handle(.sent(error: "Mac に接続できません")), [.speak("送れませんでした。Mac に接続できません")])
+    expectEq(m.handle(.spoken), [.listen(window: handsFreeListenWindow)], "a failure is an announcement: listen")
+    expect(!m.awaitingResult, "nothing delivered")
+    _ = m.handle(.silence)
+    _ = m.handle(.rowChanged(old: BoardRow(sessionId: "s", status: "working", label: "L", cwd: ""),
+                             new: BoardRow(sessionId: "s", status: "error", label: "L", cwd: "")))
+    _ = m.handle(.announcementReady("エラー"))
+    expectEq(m.handle(.headset), [.stopSpeaking, .listen(window: handsFreeListenWindow)], "the button cuts the speech short")
+    expectEq(m.handle(.spoken), [], "a late finish of the cut speech is ignored")
+    expectEq(m.handle(.exit), [.stopSpeaking, .stopListening, .end])
+    expectEq(m.phase, .ended)
+    expectEq(m.handle(.headset), [], "ended: inert")
+
+    _ = m.handle(.start); _ = m.handle(.heard("b")); _ = m.handle(.cleaned("B")); _ = m.handle(.spoken)
+    expectEq(m.handle(.sentByHand), [.stopSpeaking, .stopListening], "tapped 送信 meanwhile: the voice confirm is dropped")
+    expectEq(m.phase, .quiet)
+    expect(m.awaitingResult, "and the result is awaited")
+    expectEq(m.handle(.heard("はい")), [], "a late yes can't send it twice")
+
+    var p = HandsFreeMachine(label: "L")
+    _ = p.handle(.start); _ = p.handle(.silence)
+    _ = p.handle(.rowChanged(old: BoardRow(sessionId: "s", status: "working", label: "L", cwd: ""),
+                             new: BoardRow(sessionId: "s", status: "idle", label: "L", cwd: "")))
+    expectEq(p.phase, .preparing)
+    expectEq(p.handle(.sentByHand), [], "an announcement being prepared isn't lost")
+    expectEq(p.handle(.announcementReady("done")), [.speak("done")])
+}
+
 if testFailures == 0 {
     print("OK — \(testAssertions) assertions passed")
     exit(0)

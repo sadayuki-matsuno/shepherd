@@ -21,6 +21,9 @@ final class BoardStore {
     }
 
     private(set) var boards: [MacBoard] = []
+    // Hands-free mode is on: keep the subscriptions through the background (the app stays alive on
+    // its audio session), so the watched session's changes still arrive with the screen locked.
+    @ObservationIgnored var keepAlive = false
     @ObservationIgnored private var configured: [HostEndpoint] = []
     // The live link per board key, with the generation it was dialed under: a link's callbacks act
     // only while it is still the current one — an old link's late onEnd after a retarget or redial

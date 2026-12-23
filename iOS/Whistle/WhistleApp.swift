@@ -20,7 +20,7 @@ struct WhistleApp: App {
                 .onChange(of: port) { configure() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { store.start() } else if phase == .background { store.stop(); speaker.stop() }
+            if phase == .active { store.start() } else if phase == .background, !store.keepAlive { store.stop(); speaker.stop() }
         }
     }
 
