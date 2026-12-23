@@ -16,6 +16,8 @@ struct VoiceSheet: View {
     @State private var sending = false
     @State private var result: String?
     @State private var sent = false
+    // Dropped on Send and when dictation starts: the keyboard would otherwise cover the result line.
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
         let row = store.liveRow(ref)
@@ -33,6 +35,7 @@ struct VoiceSheet: View {
 
                 Section("話す") {
                     Button {
+                        editorFocused = false
                         if recognizer.isRecording { finishDictation(row) } else { Task { await recognizer.start(localeId: localeId) } }
                     } label: {
                         Label(recognizer.isRecording ? "止めて整える" : "話しはじめる",
@@ -50,7 +53,7 @@ struct VoiceSheet: View {
                     if cleaning {
                         HStack { ProgressView(); Text("端末上の AI で整えています…") }
                     }
-                    TextEditor(text: $draft).frame(minHeight: 110)
+                    TextEditor(text: $draft).frame(minHeight: 110).focused($editorFocused)
                     if !raw.isEmpty && raw != draft {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("元の書き起こし").font(.caption).foregroundStyle(.secondary)
@@ -65,6 +68,7 @@ struct VoiceSheet: View {
 
                 Section {
                     Button {
+                        editorFocused = false
                         Task { await send(row) }
                     } label: {
                         HStack { Spacer(); if sending { ProgressView() } else { Label("送信", systemImage: "paperplane.fill") }; Spacer() }
@@ -78,6 +82,7 @@ struct VoiceSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(row.cwdName)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { recognizer.stop(); dismiss() } }
